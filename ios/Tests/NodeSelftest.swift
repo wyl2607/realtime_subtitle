@@ -63,6 +63,15 @@ struct NodeSelftest {
         check(NodeHello(src: "de", dst: "z") == nil, "单字符非法")
         check(NodeHello(src: "", dst: "zh") == nil, "空串非法")
         check(NodeHello(src: "de", dst: "") == nil, "空目标语言非法")
+        check(NodeHello(src: "de\n", dst: "zh") == nil, "HC-B12：src 尾随换行非法")
+        check(NodeHello(src: "zh-Hans\n", dst: "de") == nil, "HC-B12：带地区码尾随换行非法")
+        check(NodeHello(src: " de", dst: "zh") == nil, "HC-B12：src 首尾空格非法")
+        check(NodeHello(src: "de ", dst: "zh") == nil, "HC-B12：src 尾随空格非法")
+        check(NodeHello(src: "de\u{0000}", dst: "zh") == nil, "HC-B12：src 控制字符非法")
+        check(!NodeEvent.isValidFinalTime(a0: Double.infinity, a1: 1),
+              "HC-B12：直接构造的非有限 a0 必须被 isFinite 校验拒绝")
+        check(!NodeEvent.isValidFinalTime(a0: 0, a1: Double.infinity),
+              "HC-B12：直接构造的非有限 a1 必须被 isFinite 校验拒绝")
     }
 
     static func testParse(_ check: (Bool, String) -> Void) {

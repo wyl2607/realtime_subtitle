@@ -5,7 +5,7 @@ struct NodeHello {
     let src: String
     let dst: String
 
-    private static let languageCodePattern = "^[a-z]{2,3}(-[A-Za-z]{2,4})?$"
+    private static let languageCodePattern = "^[a-z]{2,3}(-[A-Za-z]{2,4})?\\z"
 
     init?(src: String, dst: String) {
         guard Self.isValidLanguageCode(src), Self.isValidLanguageCode(dst) else {
@@ -46,8 +46,8 @@ enum NodeEvent {
             guard let id = intValue(object["id"]),
                   let a0 = doubleValue(object["a0"]),
                   let a1 = doubleValue(object["a1"]),
-                  let text = object["text"] as? String,
-                  a0.isFinite, a1.isFinite, a0 >= 0, a1 >= a0 else { return nil }
+                  isValidFinalTime(a0: a0, a1: a1),
+                  let text = object["text"] as? String else { return nil }
             return .final(id: id, a0: a0, a1: a1, text: text)
         case "translation":
             guard let id = intValue(object["id"]),
@@ -62,6 +62,11 @@ enum NodeEvent {
         default:
             return nil
         }
+    }
+
+    /// final 时间的纯校验函数，供响应解析和自测共同使用。
+    static func isValidFinalTime(a0: Double, a1: Double) -> Bool {
+        a0.isFinite && a1.isFinite && a0 >= 0 && a1 >= a0
     }
 
     /// 从 `status/loading` 帧里取 `elapsed_s`（节点从开始加载本会话起算的秒数）。

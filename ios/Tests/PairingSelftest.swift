@@ -36,9 +36,15 @@ func runPairingSelftest(_ check: (Bool, String) -> Void) {
         ("src 大写 DE", "DE", "zh"),
         ("dst 含下划线 zh_CN", "de", "zh_CN"),
         ("src 为空", "", "zh"),
-        ("dst 过长", "de", "zhhhh")
+        ("dst 过长", "de", "zhhhh"),
+        ("src 尾随换行", "de\n", "zh"),
+        ("src 首部空格", " de", "zh"),
+        ("dst 尾随空格", "de", "zh "),
+        ("dst 控制字符", "de", "zh\u{0000}")
     ] {
-        let invalid = "rsnode://pair?v=1&id=node123&host=mini2.tailnet.ts.net&port=8791&tok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&name=Mini2&src=\(src)&dst=\(dst)"
+        let encodedSrc = src.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? src
+        let encodedDst = dst.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? dst
+        let invalid = "rsnode://pair?v=1&id=node123&host=mini2.tailnet.ts.net&port=8791&tok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&name=Mini2&src=\(encodedSrc)&dst=\(encodedDst)"
         check(PairingLink.parse(invalid) == nil, "HC-B08：\(label) 的配对链接解析应失败")
     }
 

@@ -283,16 +283,8 @@ final class CloudClient: @unchecked Sendable {
         }
         do {
             let decoded = try JSONDecoder().decode(GroqVerboseResponse.self, from: body)
-            var previousStart = -Double.infinity
-            for segment in decoded.segments {
-                guard segment.start.isFinite,
-                      segment.end.isFinite,
-                      segment.start >= 0,
-                      segment.end >= segment.start,
-                      segment.start >= previousStart else {
-                    throw CloudClientError.decodeFailed(quota: quota)
-                }
-                previousStart = segment.start
+            guard Self.areValidSegmentTimes(decoded.segments.map { (start: $0.start, end: $0.end) }) else {
+                throw CloudClientError.decodeFailed(quota: quota)
             }
             return CloudTranscriptionResult(
                 text: decoded.text ?? decoded.segments.map(\.text).joined(separator: " "),
@@ -307,6 +299,22 @@ final class CloudClient: @unchecked Sendable {
         } catch {
             throw CloudClientError.decodeFailed(quota: quota)
         }
+    }
+
+    /// Segment 时间的纯校验函数；保持与响应解析相同的有限性、非负和顺序约束。
+    static func areValidSegmentTimes(_ segments: [(start: Double, end: Double)]) -> Bool {
+        var previousStart = -Double.infinity
+        for segment in segments {
+            guard segment.start.isFinite,
+                  segment.end.isFinite,
+                  segment.start >= 0,
+                  segment.end >= segment.start,
+                  segment.start >= previousStart else {
+                return false
+            }
+            previousStart = segment.start
+        }
+        return true
     }
 
     private func urlSessionLaunch(_ request: URLRequest) -> (@escaping CellularHTTPExchange.Completion) -> Launch {

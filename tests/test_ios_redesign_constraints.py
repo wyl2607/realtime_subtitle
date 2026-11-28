@@ -1932,25 +1932,56 @@ def test_hc_b09_cloud_segments_reject_invalid_times():
     """
     cloud = (IOS / "Shared" / "CloudClient.swift").read_text(encoding="utf-8")
     body = _extract_brace_block_b09(cloud, r"\bstatic\s+func\s+parse\s*\(")
-    for condition in [
+    validation = _extract_brace_block_b09(cloud, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(")
+    assert re.search(r"guard\s+Self\.areValidSegmentTimes\s*\(", body), (
+        "HC-B09 违反：CloudClient.parse 必须在映射 a0 前调用 areValidSegmentTimes。"
+    )
+    for condition in (
         "segment.start.isFinite",
         "segment.end.isFinite",
         "segment.start >= 0",
         "segment.end >= segment.start",
         "segment.start >= previousStart",
-        "CloudClientError.decodeFailed(quota: quota)",
-    ]:
-        assert condition in body, (
-            f"HC-B09 违反：CloudClient.parse 函数体缺少 `{condition}`。来源 bug 是服务端非法 segment 时间"
+    ):
+        assert condition in validation, (
+            f"HC-B09 违反：areValidSegmentTimes 缺少 `{condition}`。来源 bug 是服务端非法 segment 时间"
             " 被原样映射到 a0 后进入下游字幕区间；必须整条响应 decodeFailed。"
         )
-    assert "previousEnd" not in body, "HC-B09 违反：parse 不得用 previousEnd 禁止字幕重叠/嵌套。"
+    assert "CloudClientError.decodeFailed(quota: quota)" in body, (
+        "HC-B09 违反：CloudClient.parse 缺少非法 segment 的 decodeFailed 分支。"
+    )
+    assert "previousEnd" not in validation and "previousEnd" not in body, (
+        "HC-B09 违反：segment 校验不得用 previousEnd 禁止字幕重叠/嵌套。"
+    )
     decoded_at = body.index("JSONDecoder().decode")
-    validation_at = body.index("for segment in decoded.segments")
+    validation_at = body.index("areValidSegmentTimes")
     mapping_at = body.index("a0 +")
     assert decoded_at < validation_at < mapping_at, (
         "HC-B09 违反：segment 校验必须在 JSON 解码后、映射 a0 前执行。"
     )
+
+    def assert_hc_b09_shape(source: str) -> None:
+        parse_body = _extract_brace_block_b09(source, r"\bstatic\s+func\s+parse\s*\(")
+        helper_body = _extract_brace_block_b09(
+            source, r"\bstatic\s+func\s+areValidSegmentTimes\s*\("
+        )
+        assert re.search(r"guard\s+Self\.areValidSegmentTimes\s*\(", parse_body)
+        assert "segment.start >= previousStart" in helper_body
+        assert "previousEnd" not in helper_body
+
+    mutated_end_monotonic = cloud.replace(
+        "segment.start >= previousStart", "segment.start >= previousStart,\n                  segment.end >= previousEnd", 1
+    )
+    with pytest.raises(AssertionError):
+        assert_hc_b09_shape(mutated_end_monotonic)
+
+    mutated_without_call = cloud.replace("Self.areValidSegmentTimes(", "Self.removedValidation(", 1)
+    with pytest.raises(AssertionError):
+        assert_hc_b09_shape(mutated_without_call)
+
+    mutated_start_always_true = cloud.replace("segment.start >= previousStart", "true", 1)
+    with pytest.raises(AssertionError):
+        assert_hc_b09_shape(mutated_start_always_true)
     selftest = (IOS / "Tests" / "CloudClientSelftest.swift").read_text(encoding="utf-8")
     selftest_without_comments = re.sub(r"//[^\n]*|/\*.*?\*/", "", selftest, flags=re.S)
     for marker in ["-0.1", "reversed", "1e309", "later", "earlier", "overlap"]:
@@ -1962,6 +1993,48 @@ def test_hc_b09_cloud_segments_reject_invalid_times():
     assert len(hc_b09_checks) >= 2, (
         "HC-B09 违反：CloudClientSelftest 至少要有两个带 HC-B09 标记的 check( 调用；"
         "注释/字符串中的 marker 不计数。"
+    )
+
+
+def test_hc_b12_language_code_anchor_and_real_nonfinite_coverage():
+    """硬约束 HC-B12：语言码必须全串匹配，非有限时间必须覆盖真实校验分支。"""
+    node = (IOS / "Shared" / "NodeProtocol.swift").read_text(encoding="utf-8")
+    uncommented = _strip_swift_comments(node)
+    pattern = re.search(r'languageCodePattern\s*=\s*"([^"]+)"', uncommented)
+    assert pattern and pattern.group(1).endswith(r"\z") and "$" not in pattern.group(1), (
+        "HC-B12 违反：isValidLanguageCode 必须使用 \\z（或等价的全串匹配），不能以 $ 结尾。"
+    )
+
+    def assert_strict_anchor(source: str) -> None:
+        clean = _strip_swift_comments(source)
+        match = re.search(r'languageCodePattern\s*=\s*"([^"]+)"', clean)
+        assert match and match.group(1).endswith(r"\z") and "$" not in match.group(1)
+
+    mutated = node.replace(r")?\\z", r")?$", 1)
+    with pytest.raises(AssertionError):
+        assert_strict_anchor(mutated)
+
+    mutated_with_dollar_z = node.replace(r")?\\z", r")?$\\z", 1)
+    with pytest.raises(AssertionError):
+        assert_strict_anchor(mutated_with_dollar_z)
+
+    for source_name, marker in [
+        ("NodeSelftest.swift", "HC-B12：直接构造的非有限"),
+        ("CloudClientSelftest.swift", "HC-B12：直接构造的非有限"),
+    ]:
+        source = (IOS / "Tests" / source_name).read_text(encoding="utf-8")
+        assert marker in _strip_swift_comments(source), (
+            f"HC-B12 违反：{source_name} 缺少真实非有限值覆盖。"
+        )
+
+    cloud = (IOS / "Shared" / "CloudClient.swift").read_text(encoding="utf-8")
+    helper = _extract_brace_block_b09(cloud, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(")
+    assert "segment.start.isFinite" in helper and "segment.end.isFinite" in helper, (
+        "HC-B12 违反：纯校验函数必须包含 start/end 的 isFinite 分支。"
+    )
+    node_helper = _extract_function_body(node, "isValidFinalTime")
+    assert "a0.isFinite" in node_helper and "a1.isFinite" in node_helper, (
+        "HC-B12 违反：NodeEvent 纯校验函数必须包含 a0/a1 的 isFinite 分支。"
     )
 
 
@@ -2153,8 +2226,10 @@ def test_hc_b06_node_session_start_and_final_interval_guards():
     final_guard = re.search(r"guard\s+(.*?)\s+else\s*\{", final_case, re.S)
     assert final_guard, "HC-B06 违反：final 分支缺少真实 guard。"
     conditions = final_guard.group(1)
+    assert "isValidFinalTime(" in conditions, "HC-B06 违反：final guard 必须调用 isValidFinalTime。"
+    validation = _extract_function_body(node, "isValidFinalTime")
     for condition in ("a0.isFinite", "a1.isFinite", "a0 >= 0", "a1 >= a0"):
-        assert condition in conditions, f"HC-B06 违反：final guard 缺少真实条件 {condition}。"
+        assert condition in validation, f"HC-B06 违反：isValidFinalTime 缺少真实条件 {condition}。"
 
     selftest = (IOS / "Tests" / "NodeSelftest.swift").read_text(encoding="utf-8")
     assert _count_marked_checks(selftest, "HC-B06") >= 6, (
