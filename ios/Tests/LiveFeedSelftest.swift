@@ -142,6 +142,25 @@ struct LiveFeedSelftest {
         )
         check(coldChanges == 0, "HC-B05 + HC-P01：时间戳未变化时轮询不应重复发通知")
 
+        // HC-B13：Darwin 通知只是唤醒 refresh；过期广播的延迟通知不得把 lastStatusUpdate 续成现在。
+        let darwinCenter = CFNotificationCenterGetDarwinNotifyCenter()
+        let statusNotification = CFNotificationName("com.wyl2607.rsios.spike.tick" as CFString)
+        CFNotificationCenterPostNotification(darwinCenter, statusNotification, nil, nil, true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        check(
+            coldFreshFeed.lastStatusUpdate.map { abs($0.timeIntervalSince(freshWrittenAt)) < 0.001 } == true,
+            "HC-B13：持久化 updated_at 未变时收到 Darwin 通知不得推进 lastStatusUpdate"
+        )
+
+        let advancedWrittenAt = freshWrittenAt.addingTimeInterval(1)
+        check(coldStore.writeExtStatus("blocks=5 src=broadcast", at: advancedWrittenAt), "HC-B13：写入前进的持久化时间戳应成功")
+        CFNotificationCenterPostNotification(darwinCenter, statusNotification, nil, nil, true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        check(
+            coldFreshFeed.lastStatusUpdate.map { abs($0.timeIntervalSince(advancedWrittenAt)) < 0.001 } == true,
+            "HC-B13：持久化 updated_at 前进时收到 Darwin 通知必须跟随前进"
+        )
+
         // HC-B05：未来时间戳（时钟回拨）冷启动不得被采纳，也不能在时钟追上时重新生效。
         let futureAt = fixedNow.addingTimeInterval(60)
         check(coldStore.writeExtStatus("blocks=9 src=broadcast", at: futureAt), "HC-B05：写入未来时间戳测试状态")

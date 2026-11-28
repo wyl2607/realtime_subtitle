@@ -786,6 +786,48 @@ def test_hc_b05_cold_start_reads_persisted_status_timestamp():
     )
 
 
+def test_hc_b13_darwin_notification_cannot_revive_stale_broadcast():
+    """硬约束 HC-B13：Darwin 状态通知只能唤醒 refresh，不能把过期广播续命。
+
+    来源 bug：旧通知延迟投递或广播结束后仍投递时，回调先用 now() 覆盖
+    lastStatusUpdate，再 refresh()；这会持续占住 CaptureArbiter 的 12 秒窗口。
+    必须怎么做：回调先后只保留诊断计数与 refresh()；lastStatusUpdate 只能在
+    refresh() 成功读到且发现持久化 updated_at 前进时更新。行为覆盖时间戳不变和前进。
+    """
+    feed_text = (IOS / "RSiOS" / "LiveFeed.swift").read_text(encoding="utf-8")
+    feed_code = _blank_swift_comments(feed_text)
+    register_body = _extract_brace_block(
+        feed_code, r"\bprivate\s+func\s+registerDarwinNotifications\s*\(\s*\)\s*\{"
+    )
+    callback_header = r"CFNotificationCenterAddObserver\(center,\s*observer,\s*\{"
+    status_callback = next(
+        (
+            _extract_brace_block(register_body[match.start():], callback_header)
+            for match in re.finditer(callback_header, register_body)
+            if "statusNotificationCount" in _extract_brace_block(register_body[match.start():], callback_header)
+        ),
+        None,
+    )
+    assert status_callback is not None, "HC-B13 违反：找不到 Darwin 状态通知回调。"
+    assert "feed.refresh()" in status_callback, (
+        "HC-B13 违反：Darwin 状态回调没有调用 refresh()，持久化 updated_at 变化无法及时生效。"
+    )
+    assert not re.search(r"lastStatusUpdate\s*=|lastStatusUpdate\s*\.", status_callback), (
+        "HC-B13 违反：Darwin 状态回调直接改 lastStatusUpdate，会把过期通知伪装成新写入。"
+    )
+    count = re.search(r"statusNotificationCount\s*\+=\s*1", status_callback)
+    refresh = re.search(r"feed\.refresh\(\)", status_callback)
+    assert count and refresh and count.start() < refresh.start(), (
+        "HC-B13 违反：状态通知回调必须在同一主线程闭包中先计数、再 refresh。"
+    )
+
+    selftest = (IOS / "Tests" / "LiveFeedSelftest.swift").read_text(encoding="utf-8")
+    assert _count_check_calls_with_marker(selftest, "HC-B13") >= 2, (
+        "HC-B13 违反：LiveFeedSelftest 必须有至少 2 个真正带 HC-B13 的 check( 调用，"
+        "分别覆盖持久化时间戳未变与前进。"
+    )
+
+
 def _skip_comment(text: str, idx: int) -> int | None:
     """若 idx 处是 Swift 行/块注释起点，返回注释结束后的下标；否则返回 None。"""
     if text.startswith("//", idx):
