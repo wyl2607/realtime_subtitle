@@ -2881,3 +2881,162 @@ def test_hc_b19_cloud_fallback_tracks_local_and_recovers_to_node():
     always_true_guard = source.replace("guard usingLocal else", "guard true else", 1)
     with pytest.raises(AssertionError, match="HC-B19 违反"):
         assert_structure(always_true_guard, "恢复条件改成永真")
+
+
+def test_hc_b25_live_activity_restarts_after_dismissal():
+    """硬约束 HC-B25：锁屏实时活动被滑掉或系统结束后必须失效并重开，不得卡在死句柄。
+
+    来源 bug：LiveActivityController 原实现只判断 `activity == nil`，既没检查
+    `activity.activityState`，也没订阅 `activityStateUpdates`。用户在锁屏滑掉实时活动后，
+    `activity` 仍非 nil 且 `lastPushed` 保留旧值，`sync(capturing: true)` 不会重新 `Activity.request`，
+    后续 `update` 对已结束活动无效，导致熄屏后剩余采集期间永久失去锁屏字幕。
+
+    必须怎么改：在控制器和纯状态机 LiveActivityTracker 中同时做到：
+    1) 订阅 `activity.activityStateUpdates`，收到当前活动非 `.active`（`.dismissed`/`.ended`）
+       立即清空 `session`/`lastPushed`/`lastPushAt` 并取消尾随更新；
+    2) `sync`、`push`、`end` 在读取/推更新前都先检查 `activityState == .active`，
+       失效后清空状态；若仍在采集（含节流尾随更新）则重新 `Activity.request`；
+    3) 启动接管 `.activities` 时只接管 `.active` 活动并监听其状态更新；
+    4) `LiveActivitySelftest` 用可注入状态覆盖滑掉/结束/尾随更新/状态流/停止采集路径并接入 `run-selftest.sh`。
+    """
+    controller_path = IOS / "RSiOS" / "App" / "LiveActivityController.swift"
+    tracker_path = IOS / "RSiOS" / "App" / "LiveActivityTracker.swift"
+    assert tracker_path.is_file(), (
+        "HC-B25 违反：缺少纯状态机 ios/RSiOS/App/LiveActivityTracker.swift。"
+    )
+
+    controller = _blank_swift_comments(controller_path.read_text(encoding="utf-8"))
+    tracker = _blank_swift_comments(tracker_path.read_text(encoding="utf-8"))
+
+    init_body = _extract_brace_block(controller, r"\binit\s*\([^)]*\)\s*\{")
+    assert "Activity<SubtitleActivityAttributes>.activities" in init_body, (
+        "HC-B25 违反：LiveActivityController.init 必须检查现有实时活动。"
+    )
+    assert re.search(r"\.activityState\b", init_body) and re.search(r"\bisActive\b", init_body), (
+        "HC-B25 违反：LiveActivityController.init 必须先检查 item.activityState 是否活跃再接管。"
+    )
+    assert "observeStateUpdates(for:" in init_body, (
+        "HC-B25 违反：LiveActivityController.init 接管已有活跃活动后必须订阅 activityStateUpdates。"
+    )
+
+    map_body = _extract_brace_block(controller, r"static\s+func\s+mapState\b[^{]*\{")
+    for case_name in (".active", ".ended", ".dismissed"):
+        assert re.search(rf"case\s+{re.escape(case_name)}\s*:\s*return\s+{re.escape(case_name)}", map_body), (
+            f"HC-B25 违反：LiveActivityController.mapState 必须如实映射 {case_name}。"
+        )
+
+    start_body = _extract_brace_block(controller, r"func\s+startActivity\b[^{]*\{")
+    req_match = re.search(r"Activity\.request\s*\(", start_body)
+    obs_match = re.search(r"observeStateUpdates\s*\(\s*for\s*:", start_body)
+    assert req_match and obs_match and req_match.start() < obs_match.start(), (
+        "HC-B25 违反：startActivity 必须在 Activity.request 成功后订阅 activityStateUpdates。"
+    )
+
+    session_body = _extract_brace_block(controller, r"func\s+makeSession\b[^{]*\{")
+    assert re.search(r"Self\.mapState\s*\(\s*handle\.activity\.activityState\s*\)", session_body), (
+        "HC-B25 违反：makeSession 的 state 闭包必须实时读取 handle.activity.activityState。"
+    )
+
+    observe_body = _extract_brace_block(controller, r"func\s+observeStateUpdates\b[^{]*\{")
+    assert "activity.activityStateUpdates" in observe_body, (
+        "HC-B25 违反：observeStateUpdates 必须订阅 activity.activityStateUpdates。"
+    )
+    loop_match = re.search(r"for\s+await\s+\w+\s+in\s+updates\b", observe_body)
+    cancel_guard = re.search(r"guard\s+!\s*Task\.isCancelled\b", observe_body)
+    change_call = re.search(r"handleStateChange\s*\(\s*\w+\s*,\s*for\s*:\s*id\s*\)", observe_body)
+    break_check = re.search(r"if\s+!\s*\w+\.isActive\s*\{\s*break\s*\}", observe_body)
+    assert (
+        loop_match and cancel_guard and change_call and break_check
+        and loop_match.start() < cancel_guard.start() < change_call.start() < break_check.start()
+    ), (
+        "HC-B25 违反：observeStateUpdates 必须在取消检查后转发 handleStateChange，并在非活跃态退出监听。"
+    )
+
+    is_active_body = _extract_brace_block(tracker, r"var\s+isActive\s*:\s*Bool\s*\{")
+    assert re.search(r"self\s*==\s*\.active\b", is_active_body), (
+        "HC-B25 违反：LiveActivityLifecycleState.isActive 必须严格判定 self == .active。"
+    )
+
+    invalidate_body = _extract_brace_block(tracker, r"private\s+func\s+invalidateSession\b[^{]*\{")
+    for stmt in (
+        r"trailingUpdate\?\.cancel\(\)",
+        r"session\s*=\s*nil",
+        r"lastPushed\s*=\s*nil",
+        r"lastPushAt\s*=\s*\.distantPast",
+    ):
+        assert re.search(stmt, invalidate_body), (
+            f"HC-B25 违反：invalidateSession 缺少清理语句 {stmt}。"
+        )
+
+    check_inactive_body = _extract_brace_block(tracker, r"private\s+func\s+invalidateIfInactive\b[^{]*\{")
+    cond_match = re.search(r"if\s+!\s*session\.state\(\)\.isActive\s*\{", check_inactive_body)
+    inv_call = re.search(r"\binvalidateSession\s*\(\s*\)", check_inactive_body)
+    assert cond_match and inv_call and cond_match.start() < inv_call.start(), (
+        "HC-B25 违反：invalidateIfInactive 必须在 !session.state().isActive 时调用 invalidateSession()。"
+    )
+
+    sync_body = _extract_brace_block(tracker, r"func\s+sync\b[^{]*\{")
+    sync_inv = re.search(r"\binvalidateIfInactive\s*\(\s*\)", sync_body)
+    sync_cap = re.search(r"guard\s+capturing\s+else\b", sync_body)
+    sync_nil = re.search(r"if\s+session\s*==\s*nil\b", sync_body)
+    sync_dedup = re.search(r"guard\s+state\s*!=\s*lastPushed\b", sync_body)
+    assert (
+        sync_inv and sync_cap and sync_nil and sync_dedup
+        and sync_inv.start() < sync_cap.start() < sync_nil.start() < sync_dedup.start()
+    ), (
+        "HC-B25 违反：sync 必须在 guard capturing、session == nil 与 state != lastPushed 之前先执行 invalidateIfInactive()。"
+    )
+
+    push_body = _extract_brace_block(tracker, r"private\s+func\s+push\b[^{]*\{")
+    push_inv = re.search(r"\binvalidateIfInactive\s*\(\s*\)", push_body)
+    push_guard = re.search(r"guard\s+let\s+session\s+else\b", push_body)
+    push_restart = re.search(r"start\s*\(\s*sourceName\s*:\s*sourceName\s*,\s*state\s*:\s*state\s*\)", push_body)
+    push_last = re.search(r"lastPushed\s*=\s*state\b", push_body)
+    push_update = re.search(r"session\.update\s*\(\s*state\s*\)", push_body)
+    assert (
+        push_inv and push_guard and push_restart and push_last and push_update
+        and push_inv.start() < push_guard.start() < push_restart.start() < push_last.start() < push_update.start()
+    ), (
+        "HC-B25 违反：push 必须在写入 lastPushed 与调用 session.update 之前检查失效，并在失效时改走 start 重建。"
+    )
+
+    end_body = _extract_brace_block(tracker, r"private\s+func\s+end\b[^{]*\{")
+    end_inv = re.search(r"\binvalidateIfInactive\s*\(\s*\)", end_body)
+    end_guard = re.search(r"guard\s+let\s+current\s*=\s*session\s+else\b", end_body)
+    end_call = re.search(r"current\.end\s*\(\s*state\s*\)", end_body)
+    assert end_inv and end_guard and end_call and end_inv.start() < end_guard.start() < end_call.start(), (
+        "HC-B25 违反：end 必须在解包 session 并调用 current.end 之前先执行 invalidateIfInactive()。"
+    )
+
+    state_change_body = _extract_brace_block(tracker, r"func\s+handleStateChange\b[^{]*\{")
+    sc_id_guard = re.search(r"guard\s+session\?\.id\s*==\s*id\s+else\b", state_change_body)
+    sc_active_cond = re.search(r"if\s+!\s*newState\.isActive\s*\{", state_change_body)
+    sc_inv = re.search(r"\binvalidateSession\s*\(\s*\)", state_change_body)
+    assert (
+        sc_id_guard and sc_active_cond and sc_inv
+        and sc_id_guard.start() < sc_active_cond.start() < sc_inv.start()
+    ), (
+        "HC-B25 违反：handleStateChange 必须先校验 session?.id == id，再在 !newState.isActive 时 invalidateSession()。"
+    )
+
+    selftest_path = IOS / "Tests" / "LiveActivitySelftest.swift"
+    assert selftest_path.is_file(), "HC-B25 违反：缺少 ios/Tests/LiveActivitySelftest.swift 行为自测。"
+    selftest_raw = selftest_path.read_text(encoding="utf-8")
+    assert _count_marked_check_calls(selftest_raw, "HC-B25") >= 6, (
+        "HC-B25 违反：LiveActivitySelftest 必须有至少 6 个含 HC-B25 的 check(...) 调用，注释里的 marker 不计数。"
+    )
+
+    run_selftest_lines = [
+        line for line in (IOS / "Tests" / "run-selftest.sh").read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+    run_selftest_code = "\n".join(run_selftest_lines)
+    assert "ios/RSiOS/App/LiveActivityTracker.swift" in run_selftest_code, (
+        "HC-B25 违反：run-selftest.sh 未编译 LiveActivityTracker.swift。"
+    )
+    assert "ios/Tests/LiveActivitySelftest.swift" in run_selftest_code, (
+        "HC-B25 违反：run-selftest.sh 未编译 LiveActivitySelftest.swift。"
+    )
+    assert ".tmp/liveactivityselftest" in run_selftest_code, (
+        "HC-B25 违反：run-selftest.sh 未执行 liveactivityselftest。"
+    )
