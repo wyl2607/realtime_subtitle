@@ -2816,3 +2816,68 @@ def test_hc_b14_shared_store_migration_failure_retries_in_process():
     assert b14_checks >= 10, (
         f"HC-B14 违反：SharedStoreSelftest.swift 至少应有 10 个带 HC-B14 标记的 check( 断言，实际仅 {b14_checks} 个。"
     )
+
+
+def test_hc_b19_cloud_fallback_tracks_local_and_recovers_to_node():
+    """硬约束 HC-B19：云端失败落本机必须登记本机状态，并能处理后续恢复/失效。
+
+    来源 bug：fallbackFromCloud 的 `.local` 分支只返回 stopCloudAndStartLocal，
+    没有置 usingLocal；节点恢复与本机再次失效都会因此误判为 keep，字幕链路卡死。
+    必须怎么做：`.local` 返回前置 usingLocal = true 并清句子/等待标志；`.node` 分支显式
+    usingLocal = false。AutoFallbackSelftest 必须覆盖云端失败→本机→nodeReady 切回节点，
+    以及云端失败→本机→本机失效停本机切节点。坏实现（注释关键赋值、把 usingLocal 条件改成
+    永真）和回退到 origin/master 都必须让本测试变红。
+    """
+    source = (IOS / "Shared" / "AutoFallback.swift").read_text(encoding="utf-8")
+    selftest = (IOS / "Tests" / "AutoFallbackSelftest.swift").read_text(encoding="utf-8")
+
+    def assert_structure(swift_source: str, label: str) -> None:
+        masked = _blank_swift_comments(swift_source)
+        fallback = _extract_brace_block(masked, r"private mutating func fallbackFromCloud\(\)")
+        node_case_start = fallback.index("case .node:")
+        local_case_start = fallback.index("case .local:")
+        cloud_case_start = fallback.index("case .cloud:")
+        node_case = fallback[node_case_start:local_case_start]
+        local_case = fallback[local_case_start:cloud_case_start]
+
+        node_assignment = re.search(r"\busingLocal\s*=\s*false\b", node_case)
+        node_return = re.search(r"\.stopCloudAndSwitchToNode", node_case)
+        assert node_assignment and node_return and node_assignment.start() < node_return.start(), (
+            f"HC-B19 违反（{label}）：fallbackFromCloud 的 .node 分支必须先清 usingLocal 再切节点。"
+        )
+
+        local_assignment = re.search(r"\busingLocal\s*=\s*true\b", local_case)
+        sentence_clear = re.search(r"\bsentenceInProgress\s*=\s*false\b", local_case)
+        awaiting_clear = re.search(r"\bawaitingSentenceEnd\s*=\s*false\b", local_case)
+        local_return = re.search(r"\.stopCloudAndStartLocal", local_case)
+        assert local_assignment and sentence_clear and awaiting_clear and local_return, (
+            f"HC-B19 违反（{label}）：fallbackFromCloud 的 .local 分支必须登记本机并清理句子状态。"
+        )
+        assert max(local_assignment.start(), sentence_clear.start(), awaiting_clear.start()) < local_return.start(), (
+            f"HC-B19 违反（{label}）：.local 的状态写入必须发生在 stopCloudAndStartLocal 返回之前。"
+        )
+
+        node_ready = _extract_brace_block(masked, r"private mutating func handleNodeReady\(\)")
+        assert re.search(r"guard\s+usingLocal\s+else", node_ready), (
+            f"HC-B19 违反（{label}）：handleNodeReady 必须用 usingLocal 判断是否切回节点。"
+        )
+
+    assert_structure(source, "当前实现")
+    assert _count_marked_check_calls(selftest, "HC-B19") == 2, (
+        "HC-B19 违反：AutoFallbackSelftest 必须恰有 2 个带 HC-B19 的 check(...) 调用；"
+        "只计算真实调用，注释/字符串中的 marker 不计数。"
+    )
+
+    # Mutation gate 1：注释掉关键状态赋值必须变红。
+    commented_assignment = source.replace(
+        "            usingLocal = true\n            sentenceInProgress = false",
+        "            /* usingLocal = true */\n            sentenceInProgress = false",
+        1,
+    )
+    with pytest.raises(AssertionError, match="HC-B19 违反"):
+        assert_structure(commented_assignment, "关键赋值被注释")
+
+    # Mutation gate 2：把恢复条件改成永真必须变红，而不能只靠字符串存在性放过。
+    always_true_guard = source.replace("guard usingLocal else", "guard true else", 1)
+    with pytest.raises(AssertionError, match="HC-B19 违反"):
+        assert_structure(always_true_guard, "恢复条件改成永真")

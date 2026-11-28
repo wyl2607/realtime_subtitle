@@ -169,6 +169,28 @@ func runAutoFallbackSelftest(_ check: @escaping (Bool, String) -> Void) {
         let decision = fallback.handle(.cloudHTTPStatus(401, retryAfter: nil))
         check(decision.action == .stopCloudAndStartLocal, "401 且节点不可用应落本机（实际 \(decision.action)）")
         check(decision.status == DesignTokens.Text.statusCloudKeyInvalid, "401 且节点不可用时状态仍是「云端 key 无效」（实际 \(decision.status ?? "nil")）")
+
+        let recovered = fallback.handle(.nodeReady)
+        check(
+            recovered.action == .stopLocalAndSwitchToNode && !fallback.usingLocal,
+            "HC-B19 云端失败落本机后 nodeReady 必须切回节点（实际 \(recovered.action)）"
+        )
+    }
+
+    // 云端失败落本机后，本机又失效 → 停本机并交还节点重连。
+    do {
+        var fallback = AutoFallback(
+            nodeName: "mini2",
+            localAvailable: true,
+            cloud: CloudAvailability(hasKey: true, enabled: true, translationAvailable: true, keyRevision: 1)
+        )
+        _ = fallback.startDecision()
+        _ = fallback.handle(.cloudHTTPStatus(401, retryAfter: nil))
+        let failed = fallback.handle(.localAvailabilityChanged(false))
+        check(
+            failed.action == .stopLocalAndSwitchToNode && !fallback.usingLocal,
+            "HC-B19 云端失败落本机后本机失效必须停本机切节点（实际 \(failed.action)）"
+        )
     }
 
     // 401 且既没节点也没本机 → 停掉云端，没有档位能接手。

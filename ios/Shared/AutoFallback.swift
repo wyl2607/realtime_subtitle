@@ -531,6 +531,7 @@ struct AutoFallback {
         let status = currentStatus()
         switch route.tier() {
         case .node:
+            usingLocal = false
             return AutoFallbackDecision(action: .stopCloudAndSwitchToNode, status: status)
         case .local:
             guard localAvailable else {
@@ -541,6 +542,9 @@ struct AutoFallback {
                     : AutoFallbackStatus.nodeUnavailableNoLocal(displayName)
                 return AutoFallbackDecision(action: .stopCloud, status: status)
             }
+            usingLocal = true
+            sentenceInProgress = false
+            awaitingSentenceEnd = false
             return AutoFallbackDecision(action: .stopCloudAndStartLocal, status: status)
         case .cloud:
             return AutoFallbackDecision(action: .keep, status: AutoFallbackStatus.cloud)
