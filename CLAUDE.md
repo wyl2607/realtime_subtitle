@@ -122,7 +122,7 @@ install.ps1 按显存自动生成的默认档位：
 | 无 NVIDIA 卡（含 AMD/Intel） | small / cpu / int8 | qwen3.5:2b | 延迟约 5-10 秒；Ollama 自己或许还能用上非 N 卡的 GPU。Win11 22H2+ 可改 `ASR_SOURCE = "livecaptions"` 把识别交给系统（第 4 节第 50 条） |
 | 显存 ~4GB | small / cuda / int8 | qwen3.5:2b | |
 | 显存 ~6GB | large-v3-turbo / int8 | qwen3.5:2b | 余量 >2.5GB 可升 4b |
-| 显存 ~8GB（主流游戏卡） | large-v3-turbo / float16 | qwen3.5:4b | 9b 会贴上限、层挪 CPU 变慢 |
+| 显存 ~8GB（主流游戏卡） | large-v3-turbo / int8_float16 | qwen3.5:4b | 9b 会贴上限、层挪 CPU 变慢。float16 在 8GB 卡上会和翻译抢显存（2026-12-06 RTX 5060 实测：Whisper 2.1→1.1GB、转写快 22%、逐词一致 97.8%） |
 | 显存 ≥10GB | large-v3-turbo / float16 | qwen3.5:9b | 参考机：RTX 4070 12GB |
 
 微调原则（用户抱怨时按这个调）：

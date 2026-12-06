@@ -211,11 +211,15 @@ GAME_MODE_OLLAMA_MODEL = None  # 主模型已是最轻档，游戏模式别再�
 # 9b(5.6GB) 在 8GB 卡上会贴上限：Ollama 把放不下的层挪 CPU，翻译慢 1-2 秒。
 # 想追求翻译质量可手动改 OLLAMA_MODEL = "qwen3.5:9b" 自己实测
 WHISPER_MODEL = "large-v3-turbo"
-WHISPER_COMPUTE_TYPE = "float16"
+# int8_float16 而不是 float16：RTX 5060 8GB 实测（ctranslate2 4.9.0）float16 时整卡
+# 7.3/8GB，翻译预热和识别抢显存，出现「GPU繁忙滞后6秒」、翻译 p90 53 秒。
+# int8_float16 同段 300 秒德语：Whisper 显存 2111→1137MB、转写快 22%、逐词一致 97.8%。
+# 觉得识别变差就改回 "float16"。
+WHISPER_COMPUTE_TYPE = "int8_float16"
 OLLAMA_MODEL = "qwen3.5:4b"
 GAME_MODE_OLLAMA_MODEL = None  # 主模型已是4b，游戏模式不用再切
 "@ | Out-File -FilePath $localCfg -Encoding utf8
-    Write-Host "  ✅ 显存约8GB，已生成 config_local.py（turbo float16 + qwen3.5:4b）"
+    Write-Host "  ✅ 显存约8GB，已生成 config_local.py（turbo int8_float16 + qwen3.5:4b）"
 } else {
     Write-Host "  ✅ 显存充足（≥10GB），使用默认高配（large-v3-turbo float16 + qwen3.5:9b）"
 }
