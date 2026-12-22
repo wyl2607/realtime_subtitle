@@ -208,6 +208,108 @@ struct SharedStoreSelftest {
         check(migratingStore.readCloudEnabled(), "首次读缺失键应从旧 Keychain 迁出 cloud_enabled")
         check(legacyBox.deletedKeys.contains(SharedStore.Key.cloudEnabled), "cloud_enabled 迁移后应删除旧项")
 
+        // 8. HC-B14：迁移写失败或删旧项失败时，同进程后续读取可重试，不得丢失旧设置或长期残留旧项
+        let retryRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sharedstore-b14-retry-\(UUID().uuidString)", isDirectory: false)
+        defer { try? FileManager.default.removeItem(at: retryRoot) }
+        try? Data("not-a-directory".utf8).write(to: retryRoot)
+
+        let retryBox = LegacyBox()
+        retryBox.values = [
+            SharedStore.Key.engineMode: "node",
+            SharedStore.Key.cloudEnabled: "1",
+        ]
+        let retryStore = SharedStore(
+            rootURL: retryRoot,
+            legacyRead: { key in
+                retryBox.readCount += 1
+                return retryBox.values[key]
+            },
+            legacyDelete: { key in
+                retryBox.deletedKeys.append(key)
+                retryBox.values.removeValue(forKey: key)
+                return true
+            }
+        )
+
+        check(retryStore.readEngineMode() == "node", "HC-B14：迁移写失败时首次 readEngineMode 应保留旧值 node")
+        check(retryStore.readCloudEnabled() == true, "HC-B14：迁移写失败时首次 readCloudEnabled 应保留旧值 true")
+        check(
+            !retryBox.deletedKeys.contains(SharedStore.Key.engineMode)
+                && !retryBox.deletedKeys.contains(SharedStore.Key.cloudEnabled),
+            "HC-B14：迁移写失败时不得删除旧 Keychain 项"
+        )
+        check(retryStore.readEngineMode() == "node", "HC-B14：写失败后同进程再次 readEngineMode 不得丢设置回退 auto")
+        check(retryStore.readCloudEnabled() == true, "HC-B14：写失败后同进程再次 readCloudEnabled 不得丢设置回退 false")
+
+        try? FileManager.default.removeItem(at: retryRoot)
+        check(retryStore.readEngineMode() == "node", "HC-B14：容器恢复可写后再次 readEngineMode 应成功迁出")
+        check(retryStore.readCloudEnabled() == true, "HC-B14：容器恢复可写后再次 readCloudEnabled 应成功迁出")
+        check(
+            FileManager.default.fileExists(atPath: retryRoot.appendingPathComponent(SharedStore.Key.engineMode).path)
+                && FileManager.default.fileExists(atPath: retryRoot.appendingPathComponent(SharedStore.Key.cloudEnabled).path),
+            "HC-B14：重试迁移成功后文件应落地"
+        )
+        check(
+            retryBox.deletedKeys.contains(SharedStore.Key.engineMode)
+                && retryBox.deletedKeys.contains(SharedStore.Key.cloudEnabled),
+            "HC-B14：重试迁移成功后应删除旧 Keychain 项"
+        )
+        let readsAfterB14Recovery = retryBox.readCount
+        check(retryStore.readEngineMode() == "node", "HC-B14：迁移完成后再次读应直接读文件")
+        check(retryBox.readCount == readsAfterB14Recovery, "HC-B14：迁移完成后不应再读旧 Keychain")
+
+        let deleteRetryDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sharedstore-b14-delete-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: deleteRetryDir) }
+
+        final class DeleteRetryBox: @unchecked Sendable {
+            var values: [String: String] = [
+                SharedStore.Key.extStatus: "stale status",
+                SharedStore.Key.engineMode: "local",
+            ]
+            var allowDelete = false
+            var readCount = 0
+            var deleteCount = 0
+        }
+        let deleteBox = DeleteRetryBox()
+        let deleteRetryStore = SharedStore(
+            rootURL: deleteRetryDir,
+            legacyRead: { key in
+                deleteBox.readCount += 1
+                return deleteBox.values[key]
+            },
+            legacyDelete: { key in
+                deleteBox.deleteCount += 1
+                guard deleteBox.allowDelete else { return false }
+                deleteBox.values.removeValue(forKey: key)
+                return true
+            }
+        )
+
+        check(deleteRetryStore.readExtStatus() == nil, "HC-B14：deleteOnly 删除失败时应返回 nil")
+        check(deleteBox.values[SharedStore.Key.extStatus] == "stale status", "HC-B14：deleteOnly 删除失败时旧项应保留以便重试")
+        check(deleteRetryStore.readEngineMode() == "local", "HC-B14：迁移写成功但删旧项失败时仍应返回 local")
+        check(
+            FileManager.default.fileExists(atPath: deleteRetryDir.appendingPathComponent(SharedStore.Key.engineMode).path),
+            "HC-B14：迁移写成功时新文件应已落地"
+        )
+
+        deleteBox.allowDelete = true
+        check(deleteRetryStore.readExtStatus() == nil, "HC-B14：恢复可删后再次 readExtStatus 应返回 nil")
+        check(deleteBox.values[SharedStore.Key.extStatus] == nil, "HC-B14：deleteOnly 重试后应清除旧 Keychain 项")
+        check(deleteRetryStore.readEngineMode() == "local", "HC-B14：文件已存在且有待删记录时再读应返回 local")
+        check(deleteBox.values[SharedStore.Key.engineMode] == nil, "HC-B14：文件已存在时待删重试应清除旧 Keychain 项")
+
+        let readsAfterDeleteCleanup = deleteBox.readCount
+        let deletesAfterCleanup = deleteBox.deleteCount
+        check(deleteRetryStore.readExtStatus() == nil, "HC-B14：旧项清理完成后再读 ext_status 仍返回 nil")
+        check(deleteRetryStore.readEngineMode() == "local", "HC-B14：旧项清理完成后再读 engine_mode 仍返回 local")
+        check(
+            deleteBox.readCount == readsAfterDeleteCleanup && deleteBox.deleteCount == deletesAfterCleanup,
+            "HC-B14：旧项清理完成后不应再重复查询或删除旧 Keychain"
+        )
+
         if failures.isEmpty {
             print("SHARED STORE SELFTEST OK")
         } else {

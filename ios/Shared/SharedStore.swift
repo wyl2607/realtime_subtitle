@@ -53,8 +53,10 @@ public final class SharedStore: @unchecked Sendable {
     private let legacyRead: @Sendable (String) -> String?
     private let legacyDelete: @Sendable (String) -> Bool
     private let lock = NSLock()
-    // Protected by lock: each key gets at most one legacy Keychain check per process.
+    // Protected by lock: keys whose legacy Keychain state is settled in this process.
     private var legacyKeysChecked: Set<String> = []
+    // Protected by lock: keys whose legacy Keychain deletion failed and must be retried.
+    private var legacyDeletePending: Set<String> = []
     private let logger = Logger(subsystem: "com.wyl2607.rsios.spike", category: "shared-store")
 
     public init(
@@ -95,6 +97,14 @@ public final class SharedStore: @unchecked Sendable {
             let url = fileURL(rootURL: rootURL, key: key)
             let fileExists = FileManager.default.fileExists(atPath: url.path)
             if fileExists {
+                if legacyDeletePending.contains(key) {
+                    if legacyDelete(key) {
+                        legacyDeletePending.remove(key)
+                        legacyKeysChecked.insert(key)
+                    } else {
+                        logger.error("SharedStore legacy keychain delete retry failed key=\(key, privacy: .public)")
+                    }
+                }
                 do {
                     let data = try Data(contentsOf: url)
                     guard let value = String(data: data, encoding: .utf8) else {
@@ -111,7 +121,6 @@ public final class SharedStore: @unchecked Sendable {
             guard !legacyKeysChecked.contains(key) else {
                 return nil
             }
-            legacyKeysChecked.insert(key)
 
             let legacyValue = legacyRead(key)
             switch Self.shouldMigrateFromKeychain(
@@ -120,19 +129,31 @@ public final class SharedStore: @unchecked Sendable {
                 legacyValue: legacyValue
             ) {
             case .deleteOnly:
-                if !legacyDelete(key) {
+                if legacyDelete(key) {
+                    legacyDeletePending.remove(key)
+                    legacyKeysChecked.insert(key)
+                } else {
+                    legacyDeletePending.insert(key)
                     logger.error("SharedStore stale legacy keychain delete failed key=\(key, privacy: .public)")
                 }
                 return nil
             case .migrateValue:
-                guard let legacyValue else { return nil }
+                guard let legacyValue else {
+                    legacyKeysChecked.insert(key)
+                    return nil
+                }
                 if writeUnlocked(legacyValue, to: url, rootURL: rootURL, key: key) {
-                    if !legacyDelete(key) {
+                    if legacyDelete(key) {
+                        legacyDeletePending.remove(key)
+                        legacyKeysChecked.insert(key)
+                    } else {
+                        legacyDeletePending.insert(key)
                         logger.error("SharedStore legacy keychain delete failed key=\(key, privacy: .public)")
                     }
                 }
                 return legacyValue
             case .none:
+                legacyKeysChecked.insert(key)
                 return nil
             }
         }

@@ -2662,3 +2662,115 @@ def test_hc_b21_integer_boundaries_use_exact_conversion_without_trap():
     assert _count_marked_check_calls(quota_selftest, "HC-B21") == 4, (
         "HC-B21 违反：QuotaLedgerSelftest 必须有 NSNumber 的四个边界用例。"
     )
+
+
+def test_hc_b14_shared_store_migration_failure_retries_in_process():
+    """硬约束 HC-B14：SharedStore 迁移写或删失败后，本进程后续读取必须可重试，不得永久丢失旧设置或残留旧项。
+
+    来源 bug：SharedStore.read(key:) 在 legacyRead / writeUnlocked / legacyDelete 成功前就执行
+    legacyKeysChecked.insert(key)，导致 App Group 暂时不可写时同进程后续读取在 guard 直接返回 nil，
+    engine_mode / cloud_enabled 静默退回默认值；且 legacyDelete 失败但文件已落地时不再重试删除旧项。
+    必须怎么做：只在 lock.withLock 内、迁移写入与删旧成功后（或 deleteOnly 删成功 / .none 确认无旧项）
+    才调用 legacyKeysChecked.insert(key)；legacyDelete 失败时记入 legacyDeletePending 并在 fileExists
+    分支重试删除；SharedStoreSelftest 需覆盖 HC-B14 写失败重试与删失败重试断言。
+    """
+    store_text = (IOS / "Shared" / "SharedStore.swift").read_text(encoding="utf-8")
+    store_code = _blank_swift_comments(store_text)
+
+    read_body = _extract_brace_block(
+        store_code, r"public\s+func\s+read\s*\(\s*key\s*:\s*String\s*\)\s*->\s*String\?\s*\{"
+    )
+    lock_body = _extract_brace_block(read_body, r"lock\.withLock\s*\{")
+    lock_start = read_body.index(lock_body)
+    outside_lock = read_body[:lock_start] + read_body[lock_start + len(lock_body):]
+    assert "legacyKeysChecked" not in outside_lock and "legacyDeletePending" not in outside_lock, (
+        "HC-B14 违反：legacyKeysChecked / legacyDeletePending 的读写必须在 lock.withLock 临界区内完成。"
+    )
+
+    guard_match = re.search(r"guard\s+!\s*legacyKeysChecked\.contains\s*\(\s*key\s*\)\s+else\s*\{", lock_body)
+    switch_match = re.search(r"switch\s+Self\.shouldMigrateFromKeychain\b", lock_body)
+    assert guard_match and switch_match and guard_match.end() < switch_match.start(), (
+        "HC-B14 违反：read(key:) 必须在锁内先检查 !legacyKeysChecked.contains(key) 再进入 shouldMigrateFromKeychain。"
+    )
+    pre_switch = lock_body[guard_match.end():switch_match.start()]
+    assert not re.search(r"legacyKeysChecked\.insert\s*\(", pre_switch), (
+        "HC-B14 违反：不得在 shouldMigrateFromKeychain / writeUnlocked 成功前就执行 legacyKeysChecked.insert(key)。"
+    )
+
+    switch_body = _extract_brace_block(lock_body, r"switch\s+Self\.shouldMigrateFromKeychain\b[^{]*\{")
+    case_matches = sorted(
+        (m for m in (
+            re.search(r"\bcase\s+\.deleteOnly\s*:", switch_body),
+            re.search(r"\bcase\s+\.migrateValue\s*:", switch_body),
+            re.search(r"\bcase\s+\.none\s*:", switch_body),
+        ) if m is not None),
+        key=lambda m: m.start(),
+    )
+    assert len(case_matches) == 3, (
+        "HC-B14 违反：shouldMigrateFromKeychain 分支必须完整包含 .deleteOnly / .migrateValue / .none。"
+    )
+    cases: dict[str, str] = {}
+    for idx, match in enumerate(case_matches):
+        end = case_matches[idx + 1].start() if idx + 1 < len(case_matches) else len(switch_body)
+        label = match.group(0)
+        cases[label] = switch_body[match.end():end]
+
+    delete_only_case = next(v for k, v in cases.items() if ".deleteOnly" in k)
+    migrate_case = next(v for k, v in cases.items() if ".migrateValue" in k)
+
+    del_only_ok = _extract_brace_block(delete_only_case, r"if\s+legacyDelete\s*\(\s*key\s*\)\s*\{")
+    assert re.search(r"legacyKeysChecked\.insert\s*\(\s*key\s*\)", del_only_ok), (
+        "HC-B14 违反：.deleteOnly 分支必须在 legacyDelete(key) 成功后才标记 legacyKeysChecked.insert(key)。"
+    )
+    del_only_after_ok = delete_only_case[delete_only_case.index(del_only_ok) + len(del_only_ok):]
+    del_only_else = _extract_brace_block(del_only_after_ok, r"\belse\s*\{")
+    assert re.search(r"legacyDeletePending\.insert\s*\(\s*key\s*\)", del_only_else), (
+        "HC-B14 违反：.deleteOnly 删旧失败时必须记录 legacyDeletePending.insert(key) 以便后续重试。"
+    )
+
+    write_ok = _extract_brace_block(migrate_case, r"if\s+writeUnlocked\s*\([^)]*\)\s*\{")
+    migrate_after_write = migrate_case[migrate_case.index(write_ok) + len(write_ok):]
+    assert not re.search(r"legacyKeysChecked\.insert\s*\(", migrate_after_write), (
+        "HC-B14 违反：.migrateValue 中 writeUnlocked 失败路径不得标记 legacyKeysChecked.insert(key)。"
+    )
+    migrate_del_ok = _extract_brace_block(write_ok, r"if\s+legacyDelete\s*\(\s*key\s*\)\s*\{")
+    assert re.search(r"legacyKeysChecked\.insert\s*\(\s*key\s*\)", migrate_del_ok), (
+        "HC-B14 违反：.migrateValue 必须在 writeUnlocked 且 legacyDelete 成功后才标记 legacyKeysChecked.insert(key)。"
+    )
+    migrate_after_del = write_ok[write_ok.index(migrate_del_ok) + len(migrate_del_ok):]
+    migrate_del_else = _extract_brace_block(migrate_after_del, r"\belse\s*\{")
+    assert re.search(r"legacyDeletePending\.insert\s*\(\s*key\s*\)", migrate_del_else), (
+        "HC-B14 违反：.migrateValue 写成功但删旧失败时必须记录 legacyDeletePending.insert(key)。"
+    )
+
+    file_exists_block = _extract_brace_block(lock_body, r"if\s+fileExists\s*\{")
+    pending_block = _extract_brace_block(
+        file_exists_block, r"if\s+legacyDeletePending\.contains\s*\(\s*key\s*\)\s*\{"
+    )
+    return_val_match = re.search(r"\breturn\s+value\b", file_exists_block)
+    assert return_val_match and file_exists_block.index(pending_block) < return_val_match.start(), (
+        "HC-B14 违反：fileExists 分支必须在 return value 之前重试 legacyDeletePending。"
+    )
+    retry_del_ok = _extract_brace_block(pending_block, r"if\s+legacyDelete\s*\(\s*key\s*\)\s*\{")
+    assert re.search(r"legacyDeletePending\.remove\s*\(\s*key\s*\)", retry_del_ok) and re.search(
+        r"legacyKeysChecked\.insert\s*\(\s*key\s*\)", retry_del_ok
+    ), (
+        "HC-B14 违反：fileExists 重试 legacyDelete 成功后必须移除 legacyDeletePending 并标记 legacyKeysChecked。"
+    )
+
+    selftest_text = (IOS / "Tests" / "SharedStoreSelftest.swift").read_text(encoding="utf-8")
+    selftest_code = _blank_swift_comments(selftest_text)
+    b14_checks = 0
+    pos = 0
+    while True:
+        match = re.search(r"\bcheck\s*\(", selftest_code[pos:])
+        if not match:
+            break
+        open_idx = pos + match.end() - 1
+        close_idx = _skip_balanced(selftest_code, open_idx, "(", ")")
+        if "HC-B14" in selftest_code[open_idx:close_idx]:
+            b14_checks += 1
+        pos = close_idx
+    assert b14_checks >= 10, (
+        f"HC-B14 违反：SharedStoreSelftest.swift 至少应有 10 个带 HC-B14 标记的 check( 断言，实际仅 {b14_checks} 个。"
+    )
