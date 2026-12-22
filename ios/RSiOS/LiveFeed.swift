@@ -24,8 +24,7 @@ final class LiveFeed {
     static let pollInterval: TimeInterval = 0.5
 
     private(set) var status: String = "无"
-    /// 由持久化的写入时间（冷启动/兜底轮询）或 Darwin 通知推进；
-    /// 兜底轮询读到未变化的时间戳时不会延长广播占用窗口。
+    /// 只由成功读取且前进的持久化写入时间推进；重复轮询或 Darwin 通知不会延长广播占用窗口。
     private(set) var lastStatusUpdate: Date?
     private(set) var lines: [RecentLine] = []
     private(set) var draft: String = ""
@@ -129,7 +128,7 @@ final class LiveFeed {
         timer?.fire()
     }
 
-    /// 状态/句对各一条 Darwin 通知：只有状态那条能把「扩展刚写过」的时间往前推。
+    /// 状态/句对各一条 Darwin 通知：通知只触发 refresh()，时间以持久化 updated_at 为准。
     private func registerDarwinNotifications() {
         let center = CFNotificationCenterGetDarwinNotifyCenter()
         let observer = UnsafeRawPointer(Unmanaged.passUnretained(self).toOpaque())
@@ -139,7 +138,6 @@ final class LiveFeed {
             let feed = Unmanaged<LiveFeed>.fromOpaque(observer).takeUnretainedValue()
             DispatchQueue.main.async {
                 feed.statusNotificationCount += 1
-                feed.lastStatusUpdate = feed.now()
                 feed.refresh()
             }
         }, "com.wyl2607.rsios.spike.tick" as CFString, nil, .deliverImmediately)

@@ -169,6 +169,78 @@ func runAutoFallbackSelftest(_ check: @escaping (Bool, String) -> Void) {
         let decision = fallback.handle(.cloudHTTPStatus(401, retryAfter: nil))
         check(decision.action == .stopCloudAndStartLocal, "401 且节点不可用应落本机（实际 \(decision.action)）")
         check(decision.status == DesignTokens.Text.statusCloudKeyInvalid, "401 且节点不可用时状态仍是「云端 key 无效」（实际 \(decision.status ?? "nil")）")
+
+        let recovered = fallback.handle(.nodeReady)
+        check(
+            recovered.action == .stopLocalAndSwitchToNode && !fallback.usingLocal,
+            "HC-B19 云端失败落本机后 nodeReady 必须切回节点（实际 \(recovered.action)）"
+        )
+    }
+
+    // 云端失败落本机后，本机又失效 → 停本机并交还节点重连。
+    do {
+        var fallback = AutoFallback(
+            nodeName: "mini2",
+            localAvailable: true,
+            cloud: CloudAvailability(hasKey: true, enabled: true, translationAvailable: true, keyRevision: 1)
+        )
+        _ = fallback.startDecision()
+        _ = fallback.handle(.cloudHTTPStatus(401, retryAfter: nil))
+        let failed = fallback.handle(.localAvailabilityChanged(false))
+        check(
+            failed.action == .stopLocalAndSwitchToNode && !fallback.usingLocal,
+            "HC-B19 云端失败落本机后本机失效必须停本机切节点（实际 \(failed.action)）"
+        )
+    }
+
+    // HC-B19：本机说到半句时进入云端，进云端必须清掉 sentenceInProgress；
+    // 之后云端失败落节点、节点失败再落本机，节点 ready 时要立即切回，不能等早已不存在的句末。
+    do {
+        var fallback = AutoFallback(
+            nodeName: "mini2",
+            localAvailable: true,
+            cloud: CloudAvailability(hasKey: true, enabled: false, translationAvailable: true, keyRevision: 1)
+        )
+        _ = fallback.localFirstDecision()
+        _ = fallback.handle(.localSentenceStarted)
+        check(fallback.sentenceInProgress, "本机半句进行中应标记 sentenceInProgress")
+        let entered = fallback.updateCloud(
+            CloudAvailability(hasKey: true, enabled: true, translationAvailable: true, keyRevision: 1)
+        )
+        check(entered?.action == .startCloud, "本机半句时云端可用应切进云端（实际 \(String(describing: entered?.action))）")
+        check(!fallback.sentenceInProgress && !fallback.awaitingSentenceEnd, "切进云端时应清掉本机半句状态")
+
+        _ = fallback.handle(.nodeReady)
+        let cloudToNode = fallback.handle(.cloudHTTPStatus(401, retryAfter: nil))
+        check(cloudToNode.action == .stopCloudAndSwitchToNode, "云端 key 失效且节点就绪时应落到节点")
+        let nodeToLocal = fallback.handle(.nodeFailed)
+        check(nodeToLocal.action == .startLocal, "节点失败且本机可用时应落到本机")
+        let recovered = fallback.handle(.nodeReady)
+        check(
+            recovered.action == .stopLocalAndSwitchToNode && !fallback.usingLocal,
+            "落到节点再落到本机后节点 ready 应立即切回节点（实际 \(recovered.action)）"
+        )
+    }
+
+    // HC-B19：本机半句进云端后云端直接落本机，节点 ready 同样不能等旧句末。
+    do {
+        var fallback = AutoFallback(
+            nodeName: "mini2",
+            localAvailable: true,
+            cloud: CloudAvailability(hasKey: true, enabled: false, translationAvailable: true, keyRevision: 1)
+        )
+        _ = fallback.localFirstDecision()
+        _ = fallback.handle(.localSentenceStarted)
+        _ = fallback.updateCloud(
+            CloudAvailability(hasKey: true, enabled: true, translationAvailable: true, keyRevision: 1)
+        )
+        let directLocal = fallback.handle(.cloudHTTPStatus(401, retryAfter: nil))
+        check(directLocal.action == .stopCloudAndStartLocal, "没有就绪节点时云端失败应落到本机")
+        let recovered = fallback.handle(.nodeReady)
+        check(
+            recovered.action == .stopLocalAndSwitchToNode && !fallback.usingLocal,
+            "云端直接落本机后节点 ready 应立即切回节点（实际 \(recovered.action)）"
+        )
     }
 
     // 401 且既没节点也没本机 → 停掉云端，没有档位能接手。

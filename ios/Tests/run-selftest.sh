@@ -62,3 +62,6 @@ xcrun swiftc -O ios/Shared/CaptureArbiter.swift ios/Shared/MicCaptionIntentPolic
 # HC-B01：NetworkProbe 可取消闸门——保证 continuation 只恢复一次、取消即关闭连接不再等 5 秒。
 xcrun swiftc -swift-version 6 -O ios/Shared/NetworkProbeGate.swift ios/Tests/NetworkProbeSelftest.swift -o .tmp/networkprobeselftest
 .tmp/networkprobeselftest
+# HC-B25：锁屏实时活动被滑掉或结束后必须清空缓存并在仍采集时重新拉起。
+xcrun swiftc -swift-version 6 -O ios/RSiOS/App/LiveActivityTracker.swift ios/Tests/LiveActivitySelftest.swift -o .tmp/liveactivityselftest
+.tmp/liveactivityselftest
