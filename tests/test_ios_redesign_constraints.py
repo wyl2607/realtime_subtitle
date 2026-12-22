@@ -6,6 +6,8 @@
 import plistlib
 import re
 from pathlib import Path
+
+import pytest
 ROOT = Path(__file__).resolve().parents[1]
 IOS = ROOT / "ios"
 SOURCE_DIRS = ["RSiOS", "Engine", "Shared", "RSBroadcast", "RSLiveActivity"]
@@ -19,6 +21,147 @@ def _swift_files():
 
 def _locate(path: Path, text: str, index: int) -> str:
     return f"{path.relative_to(ROOT)}:{text.count(chr(10), 0, index) + 1}"
+
+
+def _swift_mask(source: str, *, keep_strings: bool = True) -> str:
+    """Mask Swift comments/literals while preserving offsets and newlines."""
+    masked = list(source)
+    i = 0
+    n = len(source)
+    while i < n:
+        if source.startswith("//", i):
+            i += 2
+            while i < n and source[i] not in "\r\n":
+                masked[i] = " "
+                i += 1
+            continue
+        if source.startswith("/*", i):
+            start, depth = i, 1
+            i += 2
+            while i < n and depth:
+                if source.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif source.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else: i += 1
+            for j in range(start, min(i, n)):
+                if source[j] not in "\r\n": masked[j] = " "
+            continue
+        hashes = 0
+        if source[i] == "#":
+            while i + hashes < n and source[i + hashes] == "#": hashes += 1
+            quote = i + hashes
+            if quote >= n or source[quote] != '"':
+                i += 1
+                continue
+        elif source[i] == '"':
+            quote = i
+        else:
+            i += 1
+            continue
+        multiline = source.startswith('"""', quote)
+        opening = quote + (3 if multiline else 1)
+        closing = ('"""' if multiline else '"') + ('#' * hashes)
+        i = opening
+        while i < n and not source.startswith(closing, i):
+            i += 2 if hashes == 0 and not multiline and source[i] == "\\" else 1
+        i = min(n, i + len(closing))
+        if not keep_strings:
+            for j in range(quote - hashes, i):
+                if source[j] not in "\r\n": masked[j] = " "
+    return "".join(masked)
+
+
+def _balanced_end(masked: str, open_index: int, opening: str, closing: str) -> int:
+    depth = 0
+    for index in range(open_index, len(masked)):
+        if masked[index] == opening: depth += 1
+        elif masked[index] == closing:
+            depth -= 1
+            if depth == 0: return index + 1
+    raise AssertionError(f"括号未配平：{opening}{closing}")
+
+
+def _brace_block_at(masked: str, open_brace: int) -> str:
+    """Return balanced Swift block contents at an opening brace in masked source."""
+    assert 0 <= open_brace < len(masked) and masked[open_brace] == "{"
+    end = _balanced_end(masked, open_brace, "{", "}")
+    return masked[open_brace + 1:end - 1]
+
+
+def _extract_brace_block(
+    source: str, header_pattern: str, *, start: int = 0, keep_strings: bool = True
+) -> str:
+    """按 header 正则取第一个 Swift 花括号块。
+
+    默认隐藏注释并保留字符串；keep_strings=False 时注释和字符串字面量都遮成空格
+    （返回遮掉字符串后的 code 切片）。定位/配平花括号始终用遮掉字符串的掩码，
+    字符串里的 `}` 不会截断函数体。约束检查应传 keep_strings=False，避免被注释或
+    字符串里的代码诱饵骗过。
+    """
+    code = _swift_mask(source, keep_strings=False)
+    masked = _swift_mask(source, keep_strings=keep_strings)
+    match = re.search(header_pattern, code[start:])
+    assert match is not None, f"找不到声明：{header_pattern}"
+    end = start + match.end()
+    opening = end - 1 if code[end - 1:end] == "{" else code.find("{", end)
+    assert opening >= 0, f"目标没有函数体：{header_pattern}"
+    block_end = opening + len(_brace_block_at(code, opening)) + 2
+    return masked[opening:block_end]
+
+
+def _extract_func_bodies(
+    source: str, name: str, *, keep_strings: bool = True
+) -> list[str]:
+    """提取同名 Swift 函数体列表。
+
+    默认隐藏注释并保留字符串；keep_strings=False 时注释和字符串字面量都遮成空格
+    （返回遮掉字符串后的 code 切片）。定位/配平花括号始终用遮掉字符串的掩码，
+    字符串里的 `}` 不会截断函数体。约束检查应传 keep_strings=False。
+    """
+    code = _swift_mask(source, keep_strings=False)
+    masked = _swift_mask(source, keep_strings=keep_strings)
+    bodies = []
+    for match in re.finditer(rf"\b(?:static\s+)?func\s+{re.escape(name)}\s*\(", code):
+        param_end = _balanced_end(code, match.end() - 1, "(", ")")
+        opening = code.find("{", param_end)
+        assert opening >= 0, f"未找到 Swift 函数 {name}() 的函数体"
+        block_end = opening + len(_brace_block_at(code, opening)) + 2
+        bodies.append(masked[opening:block_end])
+    return bodies
+
+
+def _extract_switch_case(source: str, label: str) -> str:
+    masked = _swift_mask(source, keep_strings=True)
+    for match in re.finditer(r"\bcase\b", masked):
+        if re.match(rf'case\s+"{re.escape(label)}"\s*:', source[match.start():]):
+            next_case = re.search(r"\bcase\b", masked[match.end():])
+            end = match.end() + next_case.start() if next_case else len(source)
+            return _swift_mask(source[match.end():end], keep_strings=False)
+    raise AssertionError(f"未找到 switch case {label!r}")
+
+
+def _count_check_calls(text: str, marker: str) -> int:
+    code, visible = _swift_mask(text, keep_strings=False), _swift_mask(text, keep_strings=True)
+    count = 0
+    for match in re.finditer(r"\bcheck\s*\(", code):
+        end = _balanced_end(code, match.end() - 1, "(", ")")
+        if marker in visible[match.start():end]: count += 1
+    return count
+
+
+def _extract_button_action_label_spans(text: str) -> list[tuple[str, int, int]]:
+    masked = _swift_mask(text, keep_strings=False)
+    spans = []
+    for match in re.finditer(r"\bButton\s*\{", masked):
+        action_open = match.end() - 1
+        action_end = action_open + len(_brace_block_at(masked, action_open)) + 2
+        label_match = re.match(r"\s*label:\s*\{", masked[action_end:])
+        if label_match is None: continue
+        label_open = action_end + label_match.end() - 1
+        label_end = label_open + len(_brace_block_at(masked, label_open)) + 2
+        spans.append((text[action_open:action_end], label_open, label_end))
+    return spans
 
 
 def test_hc_u01_only_ios_26_and_newer():
@@ -106,12 +249,22 @@ def test_hc_u05_audio_tap_closures_are_not_main_actor_isolated():
     offenders = []
     for path in sorted((IOS / "RSiOS").rglob("*.swift")):
         text = path.read_text(encoding="utf-8")
-        for m in re.finditer(r"\.installTap\(", text):
-            before = text[:m.start()]
-            func = before.rfind("func ")
-            header = before[max(0, func - 80):func + 5]
-            if "nonisolated static" not in header:
-                offenders.append(_locate(path, text, m.start()))
+        code = _swift_mask(text, keep_strings=False)
+        functions = []
+        for match in re.finditer(r"\bfunc\s+\w+\s*\(", code):
+            parameter_end = _balanced_end(code, match.end() - 1, "(", ")")
+            opening = code.find("{", parameter_end)
+            assert opening >= 0, f"未找到 Swift 函数体：{match.group(0)}"
+            block_end = opening + len(_brace_block_at(code, opening)) + 2
+            header_start = max(code.rfind("}", 0, match.start()), code.rfind("{", 0, match.start())) + 1
+            header = code[header_start:match.end()]
+            functions.append((opening, block_end, header))
+        for tap in re.finditer(r"\.installTap\(", code):
+            containing = [item for item in functions if item[0] < tap.start() < item[1]]
+            if not containing or not re.search(
+                r"\bnonisolated\s+static\b", min(containing, key=lambda item: item[1] - item[0])[2]
+            ):
+                offenders.append(_locate(path, text, tap.start()))
     assert not offenders, (
         "HC-U05 违反：installTap 不在 nonisolated static func 里：" + ", ".join(offenders)
         + "。主线程隔离的闭包在音频线程上会被 Swift 6 运行期检查直接崩溃。"
@@ -215,18 +368,27 @@ def test_hc_u11_captions_scroll_with_stable_identity():
     （2026-11-21 用户真机反馈「字幕不会自动向上滚动」）；引擎只给最近 3 句，不累积就没有可滚的内容。
     必须怎么改：ForEach 用 `\\.key`；字幕页用 LiveCaptionsView 显示 AppModel.captionLines。
     """
-    offenders = []
     for path in sorted((IOS / "RSiOS").rglob("*.swift")):
         text = path.read_text(encoding="utf-8")
-        for m in re.finditer(r"id:\s*\\\.offset", text):
-            offenders.append(_locate(path, text, m.start()))
-    assert not offenders, (
-        "HC-U11 违反：按位置做 ForEach 的 id：" + ", ".join(offenders) + "。句子用 \\.key（会话+id）。"
-    )
+        offset = re.search(r"id:\s*\\\.offset", _swift_mask(text, keep_strings=False))
+        assert offset is None, (
+            f"HC-U11 违反：{_locate(path, text, offset.start())} 按位置做 ForEach 的 id；"
+            "句子用 \\.key（会话+id）。"
+        )
     feed = (IOS / "RSiOS" / "LiveFeed.swift").read_text(encoding="utf-8")
     assert not re.search(r"struct RecentLine:[^{]*Identifiable", feed), (
         "HC-U11 违反：RecentLine 又遵守了 Identifiable。它的 id 只在单个会话内唯一，"
         "列表按它做 id 会让不同会话的同号句子互相顶替；ForEach 显式写 id: \\.key。"
+    )
+    live_captions = (IOS / "RSiOS" / "LiveCaptionsView.swift").read_text(encoding="utf-8")
+    live_body = _extract_brace_block(live_captions, r"\bvar\s+body\s*:\s*some\s+View\s*\{")
+    assert re.search(r"ForEach\(lines,\s*id:\s*\\\.key\)", live_body), (
+        "HC-U11 违反：LiveCaptionsView 必须按会话+句号使用 id: \\.key，不能按位置或默认身份。"
+    )
+    card = (IOS / "RSiOS" / "SubtitleCardView.swift").read_text(encoding="utf-8")
+    pairs = _extract_brace_block(card, r"\bprivate\s+var\s+pairs\s*:\s*some\s+View\s*\{")
+    assert re.search(r"id:\s*\\\.element\.key", pairs), (
+        "HC-U11 违反：SubtitleCardView 必须按会话+句号使用 id: \\.element.key。"
     )
     live = (IOS / "RSiOS" / "Pages" / "LivePage.swift").read_text(encoding="utf-8")
     assert "LiveCaptionsView(" in live and "model.captionLines" in live, (
@@ -380,163 +542,6 @@ def test_hc_u17_retry_followups_generation_and_single_waiter():
     )
 
 
-def _extract_brace_block(text: str, header_pattern: str) -> str:
-    """按花括号配平抽取 Swift 声明块（跳过字符串字面量与注释，避免按第一个 `}` 截断）。"""
-    match = re.search(header_pattern, text)
-    assert match is not None, f"找不到声明：{header_pattern}"
-    start = text.index("{", match.end() - 1)
-    depth = 0
-    i = start
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == '"':
-            i += 1
-            while i < n:
-                if text[i] == "\\":
-                    i += 2
-                    continue
-                if text[i] == '"':
-                    i += 1
-                    break
-                i += 1
-            continue
-        if text.startswith("//", i):
-            nl = text.find("\n", i)
-            i = n if nl == -1 else nl + 1
-            continue
-        if text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            i = n if end == -1 else end + 2
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start:i + 1]
-        i += 1
-    raise AssertionError(f"{header_pattern} 的花括号没有配平")
-
-
-def _strip_swift_comments(text: str) -> str:
-    """去掉单行/多行注释（保留字符串内容）。"""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == '"':
-            j = i + 1
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                    continue
-                if text[j] == '"':
-                    j += 1
-                    break
-                j += 1
-            out.append(text[i:j])
-            i = j
-            continue
-        if text.startswith("//", i):
-            nl = text.find("\n", i)
-            i = n if nl == -1 else nl
-            continue
-        if text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            i = n if end == -1 else end + 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _strip_swift_comments_and_strings_preserving_layout(text: str) -> str:
-    """用空白替换 Swift 注释和字符串，保留索引/换行以便精确定位代码块。"""
-    chars = list(text)
-    i = 0
-    n = len(text)
-    while i < n:
-        if text[i] == '"':
-            chars[i] = " "
-            i += 1
-            while i < n:
-                if text[i] == "\\":
-                    chars[i] = " "
-                    i += 1
-                    if i < n and text[i] != "\n":
-                        chars[i] = " "
-                        i += 1
-                    continue
-                if text[i] == '"':
-                    chars[i] = " "
-                    i += 1
-                    break
-                if text[i] != "\n":
-                    chars[i] = " "
-                i += 1
-            continue
-        if text.startswith("//", i):
-            while i < n and text[i] != "\n":
-                chars[i] = " "
-                i += 1
-            continue
-        if text.startswith("/*", i):
-            chars[i] = chars[i + 1] = " "
-            i += 2
-            while i < n:
-                if text.startswith("*/", i):
-                    chars[i] = chars[i + 1] = " "
-                    i += 2
-                    break
-                if text[i] != "\n":
-                    chars[i] = " "
-                i += 1
-            continue
-        i += 1
-    return "".join(chars)
-
-
-def _extract_swift_code_block(text: str, header_pattern: str) -> str:
-    """先剥掉注释/字符串，再按配对花括号截取 Swift 代码块。"""
-    code = _strip_swift_comments_and_strings_preserving_layout(text)
-    match = re.search(header_pattern, code)
-    assert match is not None, f"找不到声明：{header_pattern}"
-    start = code.index("{", match.end() - 1)
-    depth = 0
-    for i in range(start, len(code)):
-        if code[i] == "{":
-            depth += 1
-        elif code[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return code[start:i + 1]
-    raise AssertionError(f"{header_pattern} 的花括号没有配平")
-
-
-def _count_check_calls_with_marker(text: str, marker: str) -> int:
-    """只统计同一个 check(...) 调用参数中的 marker，忽略注释和字符串外的括号。"""
-    code = _strip_swift_comments_and_strings_preserving_layout(text)
-    count = 0
-    for match in re.finditer(r"\bcheck\s*\(", code):
-        depth = 0
-        end = None
-        for i in range(match.end() - 1, len(code)):
-            if code[i] == "(":
-                depth += 1
-            elif code[i] == ")":
-                depth -= 1
-                if depth == 0:
-                    end = i + 1
-                    break
-        assert end is not None, "check( 调用括号没有配平"
-        original_call = text[match.start():end]
-        if marker in original_call:
-            count += 1
-    return count
-
-
 def test_hc_u18_non_secret_shared_data_uses_app_group_store():
     """硬约束 HC-U18：非机密共享数据改走 App Group 容器（SharedStore），Keychain 只留机密。
 
@@ -560,7 +565,7 @@ def test_hc_u18_non_secret_shared_data_uses_app_group_store():
     # 1. SharedKeychain.Account 只能有 groqKey、nodeConfig；且 SharedKeychain 不再保留旧键读写接口。
     keychain_path = IOS / "Shared" / "SharedKeychain.swift"
     keychain_text = keychain_path.read_text(encoding="utf-8")
-    account_block = _strip_swift_comments(
+    account_block = _swift_mask(
         _extract_brace_block(keychain_text, r"\b(?:public\s+)?enum\s+Account\s*\{")
     )
     account_names = set(re.findall(r"(?:\blet\b|\bvar\b|\bcase\b)\s+([A-Za-z_]\w*)", account_block))
@@ -573,7 +578,7 @@ def test_hc_u18_non_secret_shared_data_uses_app_group_store():
         f"HC-U18 违反：SharedKeychain.Account 的键值只能是 groq_key / node_config，实际为 {sorted(account_values)}。"
     )
 
-    migrate_acc_body = _strip_swift_comments(
+    migrate_acc_body = _swift_mask(
         _extract_brace_block(keychain_text, r"func\s+migrateAccessibility\s*\([^)]*\)\s*\{")
     )
     for bad_key in migrated_keys + migrated_pascal:
@@ -585,7 +590,7 @@ def test_hc_u18_non_secret_shared_data_uses_app_group_store():
             f"HC-U18 违反：SharedKeychain.swift 仍保留 read/write{suffix}，非机密键必须改走 SharedStore。"
         )
     for bad_key in migrated_keys:
-        assert bad_key not in _strip_swift_comments(keychain_text), (
+        assert bad_key not in _swift_mask(keychain_text), (
             f"HC-U18 违反：SharedKeychain.swift 仍出现非机密键 {bad_key}。"
         )
 
@@ -593,7 +598,7 @@ def test_hc_u18_non_secret_shared_data_uses_app_group_store():
     store_path = IOS / "Shared" / "SharedStore.swift"
     assert store_path.is_file(), "HC-U18 违反：缺少 ios/Shared/SharedStore.swift。"
     store_text = store_path.read_text(encoding="utf-8")
-    store_code = _strip_swift_comments(store_text)
+    store_code = _swift_mask(store_text)
     assert app_group in store_code and re.search(
         r"containerURL\s*\(\s*forSecurityApplicationGroupIdentifier\s*:", store_code
     ), (
@@ -655,7 +660,7 @@ def test_hc_u18_non_secret_shared_data_uses_app_group_store():
     )
     for path in all_swift:
         raw_text = path.read_text(encoding="utf-8")
-        code = _strip_swift_comments(raw_text)
+        code = _swift_mask(raw_text)
         for m in re.finditer(
             r"SharedKeychain\s*\.\s*(?:read|write)(?:ExtStatus|LatestLines|LatestDraft|EngineMode|CloudEnabled)\b",
             code,
@@ -711,12 +716,12 @@ def test_hc_b05_cold_start_reads_persisted_status_timestamp():
     CaptureArbiter.isFreshBroadcast 校验 age >= 0 且 <= broadcastFreshness。
     """
     store_text = (IOS / "Shared" / "SharedStore.swift").read_text(encoding="utf-8")
-    store_code = _strip_swift_comments(store_text)
+    store_code = _swift_mask(store_text)
     assert re.search(r"\bstruct\s+ExtStatusEntry\b", store_code), (
         "HC-B05 违反：SharedStore.swift 缺少带时间戳的 ExtStatusEntry 返回结构。"
     )
-    write_ext_body = _extract_swift_code_block(
-        store_text, r"public\s+func\s+writeExtStatus\b[^{]*\{"
+    write_ext_body = _extract_brace_block(
+        store_text, r"public\s+func\s+writeExtStatus\b[^{]*\{", keep_strings=False
     )
     payload_match = re.search(
         r"let\s+payload\s*=\s*ExtStatusPayload\s*\(\s*status:\s*string\s*,\s*updatedAt:\s*updatedAt\.timeIntervalSince1970\s*\)",
@@ -727,23 +732,23 @@ def test_hc_b05_cold_start_reads_persisted_status_timestamp():
         "HC-B05 违反：SharedStore.writeExtStatus 必须先构造含 updatedAt 的 ExtStatusPayload，"
         "再把编码后的结构写入 ext_status。"
     )
-    decode_ext_body = _extract_swift_code_block(
-        store_text, r"func\s+decodeExtStatusEntry\b[^{]*\{"
+    decode_ext_body = _extract_brace_block(
+        store_text, r"func\s+decodeExtStatusEntry\b[^{]*\{", keep_strings=False
     )
     assert "updatedAt" in decode_ext_body and "isFinite" in decode_ext_body, (
         "HC-B05 违反：SharedStore.decodeExtStatusEntry 没有解码持久化时间戳或缺少有限值校验。"
     )
 
     engine_text = (IOS / "Engine" / "SubtitleEngine.swift").read_text(encoding="utf-8")
-    write_status_body = _extract_swift_code_block(
-        engine_text, r"private\s+func\s+writeStatus\s*\([^)]*\)\s*\{"
+    write_status_body = _extract_brace_block(
+        engine_text, r"private\s+func\s+writeStatus\s*\([^)]*\)\s*\{", keep_strings=False
     )
     assert re.search(r"SharedStore\.writeExtStatus\([^)]*,\s*at:\s*Date\(\)\s*\)", write_status_body), (
         "HC-B05 违反：SubtitleEngine.writeStatus 写状态时没有同时传写入时间（at: Date()）。"
     )
 
     feed_text = (IOS / "RSiOS" / "LiveFeed.swift").read_text(encoding="utf-8")
-    feed_code = _strip_swift_comments_and_strings_preserving_layout(feed_text)
+    feed_code = _swift_mask(feed_text, keep_strings=False)
     init_match = re.search(r"\binit\s*\((?P<params>.*?)\)\s*\{", feed_code, re.DOTALL)
     assert init_match is not None, "HC-B05 违反：找不到 LiveFeed.init 参数列表。"
     init_params = init_match.group("params")
@@ -756,8 +761,8 @@ def test_hc_b05_cold_start_reads_persisted_status_timestamp():
     assert not re.search(r"SharedStore\.readExtStatus\(\)", init_params), (
         "HC-B05 违反：LiveFeed.init 默认 readStatus 不得回退到不带时间戳的 readExtStatus()。"
     )
-    refresh_body = _extract_swift_code_block(
-        feed_text, r"\bfunc\s+refresh\s*\(\s*\)\s*\{"
+    refresh_body = _extract_brace_block(
+        feed_text, r"\bfunc\s+refresh\s*\(\s*\)\s*\{", keep_strings=False
     )
     assert re.search(r"lastStatusUpdate\s*=", refresh_body) and "entry.updatedAt" in refresh_body, (
         "HC-B05 违反：LiveFeed.refresh() 没有从持久化时间戳更新 lastStatusUpdate（不能只靠进程内 Darwin 通知）。"
@@ -767,8 +772,8 @@ def test_hc_b05_cold_start_reads_persisted_status_timestamp():
     )
 
     arbiter_text = (IOS / "Shared" / "CaptureArbiter.swift").read_text(encoding="utf-8")
-    fresh_body = _extract_swift_code_block(
-        arbiter_text, r"private\s+static\s+func\s+isFreshBroadcast\b[^{]*\{"
+    fresh_body = _extract_brace_block(
+        arbiter_text, r"private\s+static\s+func\s+isFreshBroadcast\b[^{]*\{", keep_strings=False
     )
     assert ">= 0" in fresh_body and "<= broadcastFreshness" in fresh_body, (
         "HC-B05 违反：CaptureArbiter.isFreshBroadcast 缺少未来时间戳（>= 0）或窗口上限（<= broadcastFreshness）校验。"
@@ -776,181 +781,14 @@ def test_hc_b05_cold_start_reads_persisted_status_timestamp():
 
     live_feed_selftest = (IOS / "Tests" / "LiveFeedSelftest.swift").read_text(encoding="utf-8")
     arbiter_selftest = (IOS / "Tests" / "CaptureArbiterSelftest.swift").read_text(encoding="utf-8")
-    assert _count_check_calls_with_marker(live_feed_selftest, "HC-B05") >= 4, (
+    assert _count_check_calls(live_feed_selftest, "HC-B05") >= 4, (
         "HC-B05 违反：LiveFeedSelftest 缺少真正带 HC-B05 的 check( 调用，"
         "应覆盖冷启动/过期/未来时间戳/旧格式无时间戳。"
     )
-    assert _count_check_calls_with_marker(arbiter_selftest, "HC-B05") >= 3, (
+    assert _count_check_calls(arbiter_selftest, "HC-B05") >= 3, (
         "HC-B05 违反：CaptureArbiterSelftest 缺少真正带 HC-B05 的 check( 调用，"
         "应覆盖过期/未来时间戳/旧格式无时间戳。"
     )
-
-
-def test_hc_b13_darwin_notification_cannot_revive_stale_broadcast():
-    """硬约束 HC-B13：Darwin 状态通知只能唤醒 refresh，不能把过期广播续命。
-
-    来源 bug：旧通知延迟投递或广播结束后仍投递时，回调先用 now() 覆盖
-    lastStatusUpdate，再 refresh()；这会持续占住 CaptureArbiter 的 12 秒窗口。
-    必须怎么做：回调先后只保留诊断计数与 refresh()；lastStatusUpdate 只能在
-    refresh() 成功读到且发现持久化 updated_at 前进时更新。行为覆盖时间戳不变和前进。
-    """
-    feed_text = (IOS / "RSiOS" / "LiveFeed.swift").read_text(encoding="utf-8")
-    feed_code = _blank_swift_comments(feed_text)
-    register_body = _extract_brace_block(
-        feed_code, r"\bprivate\s+func\s+registerDarwinNotifications\s*\(\s*\)\s*\{"
-    )
-    callback_header = r"CFNotificationCenterAddObserver\(center,\s*observer,\s*\{"
-    status_callback = next(
-        (
-            _extract_brace_block(register_body[match.start():], callback_header)
-            for match in re.finditer(callback_header, register_body)
-            if "statusNotificationCount" in _extract_brace_block(register_body[match.start():], callback_header)
-        ),
-        None,
-    )
-    assert status_callback is not None, "HC-B13 违反：找不到 Darwin 状态通知回调。"
-    assert "feed.refresh()" in status_callback, (
-        "HC-B13 违反：Darwin 状态回调没有调用 refresh()，持久化 updated_at 变化无法及时生效。"
-    )
-    assert not re.search(r"lastStatusUpdate\s*=|lastStatusUpdate\s*\.", status_callback), (
-        "HC-B13 违反：Darwin 状态回调直接改 lastStatusUpdate，会把过期通知伪装成新写入。"
-    )
-    count = re.search(r"statusNotificationCount\s*\+=\s*1", status_callback)
-    refresh = re.search(r"feed\.refresh\(\)", status_callback)
-    assert count and refresh and count.start() < refresh.start(), (
-        "HC-B13 违反：状态通知回调必须在同一主线程闭包中先计数、再 refresh。"
-    )
-
-    selftest = (IOS / "Tests" / "LiveFeedSelftest.swift").read_text(encoding="utf-8")
-    assert _count_check_calls_with_marker(selftest, "HC-B13") >= 2, (
-        "HC-B13 违反：LiveFeedSelftest 必须有至少 2 个真正带 HC-B13 的 check( 调用，"
-        "分别覆盖持久化时间戳未变与前进。"
-    )
-
-
-def _skip_comment(text: str, idx: int) -> int | None:
-    """若 idx 处是 Swift 行/块注释起点，返回注释结束后的下标；否则返回 None。"""
-    if text.startswith("//", idx):
-        nl = text.find("\n", idx + 2)
-        return len(text) if nl == -1 else nl + 1
-    if text.startswith("/*", idx):
-        depth = 1
-        i = idx + 2
-        n = len(text)
-        while i < n and depth > 0:
-            if text.startswith("/*", i):
-                depth += 1
-                i += 2
-            elif text.startswith("*/", i):
-                depth -= 1
-                i += 2
-            else:
-                i += 1
-        return i
-    return None
-
-
-def _skip_string_literal(text: str, idx: int) -> int:
-    """跳过 Swift 字符串字面量（含转义、多行字符串与 \\(...) 插值），返回结束后的下标。"""
-    n = len(text)
-    if text.startswith('"""', idx):
-        delim = '"""'
-        i = idx + 3
-    else:
-        delim = '"'
-        i = idx + 1
-    while i < n:
-        if text[i] == "\\":
-            if i + 1 < n and text[i + 1] == "(":
-                i = _skip_balanced(text, i + 1, "(", ")")
-            else:
-                i += 2
-            continue
-        if text.startswith(delim, i):
-            return i + len(delim)
-        i += 1
-    return n
-
-
-def _skip_balanced(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
-    """从 open_idx 处的开括号起做配对扫描（忽略字符串与注释里的括号），返回闭括号后下标。"""
-    n = len(text)
-    assert text[open_idx] == open_ch, f"期望 {open_ch!r}，实际为 {text[open_idx]!r}"
-    depth = 1
-    i = open_idx + 1
-    while i < n and depth > 0:
-        comment_end = _skip_comment(text, i)
-        if comment_end is not None:
-            i = comment_end
-            continue
-        if text[i] == '"':
-            i = _skip_string_literal(text, i)
-            continue
-        if text[i] == open_ch:
-            depth += 1
-        elif text[i] == close_ch:
-            depth -= 1
-        i += 1
-    assert depth == 0, f"括号未闭合：{open_ch}{close_ch}（起点下标 {open_idx}）"
-    return i
-
-
-def _blank_swift_comments(text: str) -> str:
-    """将 Swift 注释替换为空格（保留换行与字符串字面量），保持所有字符下标与行号不变。"""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        comment_end = _skip_comment(text, i)
-        if comment_end is not None:
-            out.append("".join("\n" if ch == "\n" else " " for ch in text[i:comment_end]))
-            i = comment_end
-            continue
-        if text[i] == '"':
-            str_end = _skip_string_literal(text, i)
-            out.append(text[i:str_end])
-            i = str_end
-            continue
-        out.append(text[i])
-        i += 1
-    return "".join(out)
-
-
-def _extract_braced_block(text: str, header_pattern: str, *, start: int = 0) -> tuple[str, int, int]:
-    """按 header_pattern（末尾含 `{`）提取括号配对块，返回 `(块文本, 左括号下标, 闭括号后下标)`。"""
-    m = re.search(header_pattern, text[start:])
-    assert m is not None, f"HC-U19 违反：未找到代码块 {header_pattern!r}。"
-    open_idx = start + m.end() - 1
-    end_idx = _skip_balanced(text, open_idx, "{", "}")
-    return text[open_idx:end_idx], open_idx, end_idx
-
-
-def _extract_func_bodies(text: str, name: str) -> list[str]:
-    """提取所有同名 Swift 函数体（支持多行/嵌套括号参数列表），按括号配对截断。"""
-    bodies: list[str] = []
-    for m in re.finditer(rf"\bfunc\s+{re.escape(name)}\s*\(", text):
-        param_end = _skip_balanced(text, m.end() - 1, "(", ")")
-        brace_match = re.match(r"[^{;]*?\{", text[param_end:])
-        assert brace_match is not None, f"HC-U19 违反：函数 {name} 缺少函数体。"
-        open_idx = param_end + brace_match.end() - 1
-        end_idx = _skip_balanced(text, open_idx, "{", "}")
-        bodies.append(text[open_idx:end_idx])
-    return bodies
-
-
-def _extract_button_action_label_spans(text: str) -> list[tuple[str, int, int]]:
-    """提取所有 `Button { action } label: { label }` 的 `(action文本, label起点, label终点)`。"""
-    spans: list[tuple[str, int, int]] = []
-    for m in re.finditer(r"\bButton\s*\{", text):
-        action_open = m.end() - 1
-        action_end = _skip_balanced(text, action_open, "{", "}")
-        label_match = re.match(r"\s*label:\s*\{", text[action_end:])
-        if label_match is None:
-            continue
-        label_open = action_end + label_match.end() - 1
-        label_end = _skip_balanced(text, label_open, "{", "}")
-        spans.append((text[action_open:action_end], label_open, label_end))
-    return spans
 
 
 def test_hc_u19_transcript_untranslated_retry():
@@ -961,13 +799,13 @@ def test_hc_u19_transcript_untranslated_retry():
     会脱离 design/tokens.json 三端令牌同步。
     """
     view = (IOS / "RSiOS" / "TranscriptView.swift").read_text(encoding="utf-8")
-    view_code = _blank_swift_comments(view)
+    view_code = _swift_mask(view)
 
     # 1. 回看页未翻译分支必须在 Button action 中调用 retryTranslation，且无障碍标签与文案令牌配对。
     card_bodies = _extract_func_bodies(view_code, "card")
     assert len(card_bodies) == 1, "HC-U19 违反：TranscriptView 必须存在唯一的 card 函数。"
     card_body = card_bodies[0]
-    needs_tx_block, _, _ = _extract_braced_block(card_body, r"\bif\s+needsTranslation\s*\{")
+    needs_tx_block = _extract_brace_block(card_body, r"\bif\s+needsTranslation\s*\{")
     assert "untranslatedButton(" in needs_tx_block and "Text(DesignTokens.Text.untranslated)" not in needs_tx_block, (
         "HC-U19 违反：TranscriptView.card 的未翻译分支必须调用 untranslatedButton，不得退回裸 Text。"
     )
@@ -1002,8 +840,8 @@ def test_hc_u19_transcript_untranslated_retry():
         )
 
     # contextMenu 区间内也必须有调用 retryTranslation 的「重新翻译」按钮。
-    context_menu, _, _ = _extract_braced_block(card_body, r"\.contextMenu\s*\{")
-    ctx_retry_action, _, _ = _extract_braced_block(
+    context_menu = _extract_brace_block(card_body, r"\.contextMenu\s*\{")
+    ctx_retry_action = _extract_brace_block(
         context_menu, r"\bButton\s*\(\s*DesignTokens\.Text\.retryTranslation\s*\)\s*\{"
     )
     assert "retryTranslation(" in ctx_retry_action, (
@@ -1017,15 +855,15 @@ def test_hc_u19_transcript_untranslated_retry():
     assert "RetryTranslationPolicy.canRetry(" in retry_body, (
         "HC-U19 违反：retryTranslation 必须通过 RetryTranslationPolicy.canRetry 校验重试条件。"
     )
-    task_body, _, _ = _extract_braced_block(retry_body, r"\bTask\s*\{")
-    do_body, _, _ = _extract_braced_block(task_body, r"\bdo\s*\{")
+    task_body = _extract_brace_block(retry_body, r"\bTask\s*\{")
+    do_body = _extract_brace_block(task_body, r"\bdo\s*\{")
     assert "translator.translate(" in do_body and "store.updateTranslation(" in do_body, (
         "HC-U19 违反：retryTranslation 必须调用 translator.translate 并将结果写回 store.updateTranslation。"
     )
     assert do_body.index("translator.translate(") < do_body.index("store.updateTranslation("), (
         "HC-U19 违反：retryTranslation 必须先翻译成功再调用 store.updateTranslation 写回。"
     )
-    saved_body, _, _ = _extract_braced_block(do_body, r"\bif\s+saved\s*\{")
+    saved_body = _extract_brace_block(do_body, r"\bif\s+saved\s*\{")
     assert re.search(r"\breload\s*\(", saved_body), (
         "HC-U19 违反：retryTranslation 写回存档成功后必须调用 reload(...) 刷新回看列表。"
     )
@@ -1038,8 +876,8 @@ def test_hc_u19_transcript_untranslated_retry():
 
     # 2. RetryTranslator 必须仅走 installed 路径、先查已安装状态、不调 prepareTranslation，且有超时和去重。
     translator = (IOS / "RSiOS" / "RetryTranslator.swift").read_text(encoding="utf-8")
-    translator_code = _blank_swift_comments(translator)
-    actor_body, _, _ = _extract_braced_block(translator_code, r"\bactor\s+RetryTranslator\s*\{")
+    translator_code = _swift_mask(translator)
+    actor_body = _extract_brace_block(translator_code, r"\bactor\s+RetryTranslator\s*\{")
 
     translate_bodies = _extract_func_bodies(actor_body, "translate")
     assert len(translate_bodies) == 1, "HC-U19 违反：RetryTranslator 必须存在唯一的 translate 函数。"
@@ -1060,12 +898,12 @@ def test_hc_u19_transcript_untranslated_retry():
         "if status == .installed 的真实控制流阻止未安装资源翻译。"
     )
     if installed_guard:
-        guard_body, _, _ = _extract_braced_block(translate_body, r"\bguard\s+status\s*==\s*\.installed\s+else\s*\{")
+        guard_body = _extract_brace_block(translate_body, r"\bguard\s+status\s*==\s*\.installed\s+else\s*\{")
         assert "throw" in guard_body and "assetsNotInstalled" in guard_body, (
             "HC-U19 违反：.installed guard 的失败分支必须真正 throw/return，而不能只是读取比较结果。"
         )
     else:
-        installed_block, _, _ = _extract_braced_block(translate_body, r"\bif\s+status\s*==\s*\.installed\s*\{")
+        installed_block = _extract_brace_block(translate_body, r"\bif\s+status\s*==\s*\.installed\s*\{")
         assert "translateWithTimeout(" in installed_block, (
             "HC-U19 违反：只有 status == .installed 的 if 分支内才允许执行翻译。"
         )
@@ -1093,7 +931,7 @@ def test_hc_u19_transcript_untranslated_retry():
 
     # 3. TranscriptStore.updateTranslation 必须按行校对并原地更新译文与标脏落盘。
     store = (IOS / "RSiOS" / "TranscriptStore.swift").read_text(encoding="utf-8")
-    store_code = _blank_swift_comments(store)
+    store_code = _swift_mask(store)
     update_bodies = _extract_func_bodies(store_code, "updateTranslation")
     assert any(
         "rows[line.id].time == line.time" in body
@@ -1135,7 +973,7 @@ def test_hc_b10_retry_translation_not_overwritten_by_feed_reingest():
     非空新译文仍以最后一版为准。
     """
     store = (IOS / "RSiOS" / "TranscriptStore.swift").read_text(encoding="utf-8")
-    store_code = _blank_swift_comments(store)
+    store_code = _swift_mask(store)
     merge_bodies = _extract_func_bodies(store_code, "merge")
     assert len(merge_bodies) == 1, "HC-B10 违反：TranscriptStore 必须存在唯一的 merge 函数。"
     merge_body = merge_bodies[0]
@@ -1147,7 +985,7 @@ def test_hc_b10_retry_translation_not_overwritten_by_feed_reingest():
     )
 
     selftest = (IOS / "Tests" / "TranscriptStoreSelftest.swift").read_text(encoding="utf-8")
-    selftest_code = _blank_swift_comments(selftest)
+    selftest_code = _swift_mask(selftest)
     assert any(
         "HC-B10" in selftest_code[start:start + 800]
         for start in (m.start() for m in re.finditer(r"\bcheck\s*\(", selftest_code))
@@ -1226,11 +1064,6 @@ def _covers_path(sources: list[str], rel_path: str) -> bool:
     return any(rel == Path(s) or Path(s) in rel.parents for s in sources)
 
 
-def _strip_swift_comments_u20(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    return re.sub(r"//[^\n]*", "", text)
-
-
 def _target_swift_files(sources: list[str]) -> list[Path]:
     files: list[Path] = []
     for src in sources:
@@ -1258,10 +1091,10 @@ def test_hc_u20_app_intents_and_control_widget():
     # 1) AppShortcutsProvider + 开始/停止两条
     shortcut_files = [
         p for p in all_swift
-        if re.search(r":\s*AppShortcutsProvider\b", _strip_swift_comments_u20(p.read_text(encoding="utf-8")))
+        if re.search(r":\s*AppShortcutsProvider\b", _swift_mask(p.read_text(encoding="utf-8")))
     ]
     assert shortcut_files, "HC-U20 违反：缺少遵守 AppShortcutsProvider 的快捷指令提供者。"
-    shortcut_text = "\n".join(_strip_swift_comments_u20(p.read_text(encoding="utf-8")) for p in shortcut_files)
+    shortcut_text = "\n".join(_swift_mask(p.read_text(encoding="utf-8")) for p in shortcut_files)
     assert "StartMicCaptionsIntent(" in shortcut_text and "StopCaptionsIntent(" in shortcut_text, (
         "HC-U20 违反：AppShortcutsProvider 必须同时包含 StartMicCaptionsIntent 与 StopCaptionsIntent。"
     )
@@ -1292,7 +1125,7 @@ def test_hc_u20_app_intents_and_control_widget():
         f"HC-U20 违反：StartMicCaptionsIntent 必须存在且唯一，当前找到 {len(start_intent_files)} 处。"
     )
     start_intent_file = start_intent_files[0]
-    start_intent_code = _strip_swift_comments_u20(start_intent_file.read_text(encoding="utf-8"))
+    start_intent_code = _swift_mask(start_intent_file.read_text(encoding="utf-8"))
     assert re.search(r"supportedModes\s*(?::\s*IntentModes)?\s*(?:=\s*|\{\s*(?:return\s+)?)\.foreground\b", start_intent_code), (
         "HC-U20 违反：StartMicCaptionsIntent 必须声明前台运行（supportedModes = .foreground）。"
     )
@@ -1314,7 +1147,7 @@ def test_hc_u20_app_intents_and_control_widget():
     control_widgets = []
     widget_bundle_text = ""
     for path in widget_files:
-        text = _strip_swift_comments_u20(path.read_text(encoding="utf-8"))
+        text = _swift_mask(path.read_text(encoding="utf-8"))
         for m in re.finditer(r"\bstruct\s+(\w+)\s*:\s*ControlWidget\b", text):
             body = text[m.start():]
             next_struct = re.search(r"\n\s*struct\s+\w+\s*:", body[1:])
@@ -1336,7 +1169,7 @@ def test_hc_u20_app_intents_and_control_widget():
         is_open_intent = any(
             re.search(
                 rf"\bstruct\s+{re.escape(used_action_name)}\s*:\s*[^\{{\n]*\bOpenIntent\b",
-                _strip_swift_comments_u20(p.read_text(encoding="utf-8")),
+                _swift_mask(p.read_text(encoding="utf-8")),
             )
             for p in widget_files
         )
@@ -1440,45 +1273,6 @@ def test_hc_u21_accessibility_and_dynamic_type():
     )
     # 先遮蔽字符串和注释，再用配对括号定位闭包。不能用正则截到第一个 `}`：
     # Button 的 action/label 闭包和 modifier 参数里都可能有嵌套闭包。
-    def masked_swift(source):
-        out = list(source)
-        i = 0
-        block_depth = 0
-        while i < len(source):
-            if block_depth:
-                if source.startswith("/*", i):
-                    out[i:i + 2] = "  "; i += 2; block_depth += 1; continue
-                if source.startswith("*/", i):
-                    out[i:i + 2] = "  "; i += 2; block_depth -= 1; continue
-                if source[i] != "\n": out[i] = " "
-                i += 1
-                continue
-            if source.startswith("//", i):
-                out[i:i + 2] = "  "; i += 2
-                while i < len(source) and source[i] != "\n": out[i] = " "; i += 1
-                continue
-            if source.startswith("/*", i):
-                out[i:i + 2] = "  "; i += 2; block_depth = 1; continue
-            if source.startswith('"""', i):
-                out[i:i + 3] = "   "; i += 3
-                while i < len(source) and not source.startswith('"""', i):
-                    if source[i] != "\n": out[i] = " "
-                    i += 1
-                if i < len(source): out[i:i + 3] = "   "; i += 3
-                continue
-            if source[i] == '"':
-                out[i] = " "; i += 1
-                while i < len(source) and source[i] != '"':
-                    if source[i] == "\\" and i + 1 < len(source):
-                        out[i] = " "; out[i + 1] = " " if source[i + 1] != "\n" else "\n"; i += 2
-                    else:
-                        if source[i] != "\n": out[i] = " "
-                        i += 1
-                if i < len(source): out[i] = " "; i += 1
-                continue
-            i += 1
-        return "".join(out)
-
     def delimiter_pairs(source):
         pairs, stack = {}, []
         opens = "({["; closes = ")}]"; matching = dict(zip(closes, opens))
@@ -1556,7 +1350,7 @@ def test_hc_u21_accessibility_and_dynamic_type():
         if not path.exists():
             continue
         text = path.read_text(encoding="utf-8")
-        masked = masked_swift(text)
+        masked = _swift_mask(text, keep_strings=False)
         pairs = delimiter_pairs(masked)
         depths = depth_before(masked)
         for m in re.finditer(r"\bButton\b", masked):
@@ -1731,120 +1525,6 @@ def test_hc_b04_app_state_notifications_update_in_arrival_order_without_extra_ta
         )
 
 
-def _strip_swift_comments_and_strings(source: str, *, keep_strings: bool = False) -> str:
-    """Replace Swift comments and string contents while preserving source shape."""
-    out = list(source)
-    i = 0
-    n = len(source)
-    block_depth = 0
-    while i < n:
-        if block_depth:
-            if source.startswith("/*", i):
-                block_depth += 1
-                out[i:i + 2] = "  "
-                i += 2
-            elif source.startswith("*/", i):
-                block_depth -= 1
-                out[i:i + 2] = "  "
-                i += 2
-            else:
-                if source[i] not in "\r\n":
-                    out[i] = " "
-                i += 1
-            continue
-        if source.startswith("//", i):
-            out[i:i + 2] = "  "
-            i += 2
-            while i < n and source[i] not in "\r\n":
-                out[i] = " "
-                i += 1
-            continue
-        if source.startswith("/*", i):
-            block_depth = 1
-            out[i:i + 2] = "  "
-            i += 2
-            continue
-        raw_hashes = 0
-        if source[i] == '"':
-            quote = i
-        elif source[i] == "#":
-            while i + raw_hashes < n and source[i + raw_hashes] == "#":
-                raw_hashes += 1
-            quote = i + raw_hashes
-            if quote >= n or source[quote] != '"':
-                i += 1
-                continue
-        else:
-            i += 1
-            continue
-        if source[quote] == '"':
-            start = i
-            i = quote + 1
-            multiline = source.startswith('""', i)
-            if multiline:
-                i += 2
-            escaped = False
-            while i < n:
-                if not multiline and raw_hashes == 0 and escaped:
-                    escaped = False
-                    i += 1
-                    continue
-                if not multiline and raw_hashes == 0 and source[i] == "\\":
-                    escaped = True
-                    i += 1
-                    continue
-                closing = ('"""' if multiline else '"') + ('#' * raw_hashes)
-                if source.startswith(closing, i):
-                    i += len(closing)
-                    break
-                i += 1
-            if not keep_strings:
-                for j in range(start, min(i, n)):
-                    if source[j] not in "\r\n":
-                        out[j] = " "
-            continue
-        i += 1
-    return "".join(out)
-
-
-def _extract_swift_brace_block(source: str, signature: str) -> str:
-    """Return the brace-delimited body following a Swift function signature."""
-    code = _strip_swift_comments_and_strings(source)
-    start = code.find(signature)
-    assert start >= 0, f"未找到 Swift 函数签名：{signature}"
-    opening = code.find("{", start + len(signature))
-    assert opening >= 0, f"未找到 Swift 函数体：{signature}"
-    depth = 0
-    for index in range(opening, len(code)):
-        if code[index] == "{":
-            depth += 1
-        elif code[index] == "}":
-            depth -= 1
-            if depth == 0:
-                return code[opening + 1:index]
-    raise AssertionError(f"Swift 函数体括号未闭合：{signature}")
-
-
-def _swift_calls_containing_marker(source: str, function_name: str, marker: str) -> list[str]:
-    """Find real balanced calls whose source span contains a marker string."""
-    without_comments = _strip_swift_comments_and_strings(source, keep_strings=True)
-    code = _strip_swift_comments_and_strings(without_comments)
-    calls = []
-    for match in re.finditer(rf"\b{re.escape(function_name)}\s*\(", code):
-        depth = 0
-        for index in range(match.end() - 1, len(code)):
-            if code[index] == "(":
-                depth += 1
-            elif code[index] == ")":
-                depth -= 1
-                if depth == 0:
-                    span = without_comments[match.start():index + 1]
-                    if marker in span:
-                        calls.append(span)
-                    break
-    return calls
-
-
 def test_hc_b08_pairing_links_validate_language_codes():
     """硬约束 HC-B08：配对链接解析阶段必须拒绝无效 src/dst 语言码。
 
@@ -1855,7 +1535,9 @@ def test_hc_b08_pairing_links_validate_language_codes():
     合法 de/zh 仍须通过。此断言会在改回旧实现时变红。
     """
     pairing = (IOS / "Shared" / "PairingLink.swift").read_text(encoding="utf-8")
-    body = _extract_swift_brace_block(pairing, "static func parse(_ string: String) -> NodeConfig?")
+    body = _extract_brace_block(
+        pairing, re.escape("static func parse(_ string: String) -> NodeConfig?"), keep_strings=False
+    )
     return_config = re.search(r"\breturn\s+NodeConfig\s*\(", body)
     guard_with_both_checks = re.search(
         r"\bguard\b(?:(?!\bguard\b).)*?"
@@ -1872,96 +1554,8 @@ def test_hc_b08_pairing_links_validate_language_codes():
     )
 
     selftest = (IOS / "Tests" / "PairingSelftest.swift").read_text(encoding="utf-8")
-    marker_checks = _swift_calls_containing_marker(selftest, "check", "HC-B08")
+    marker_checks = _count_check_calls(selftest, "HC-B08")
     assert marker_checks, "HC-B08 违反：PairingSelftest.swift 必须保留带 HC-B08 标记的失败用例 check( 调用。"
-
-
-def _mask_swift_comments_and_strings_b09(source: str) -> str:
-    """Replace Swift comments/string contents while preserving offsets and newlines."""
-    masked = list(source)
-    i = 0
-    while i < len(source):
-        if source.startswith("//", i):
-            end = source.find("\n", i)
-            end = len(source) if end < 0 else end
-            for j in range(i, end):
-                masked[j] = " "
-            i = end
-            continue
-        if source.startswith("/*", i):
-            depth = 1
-            j = i + 2
-            while j < len(source) and depth:
-                if source.startswith("/*", j):
-                    depth += 1
-                    j += 2
-                elif source.startswith("*/", j):
-                    depth -= 1
-                    j += 2
-                else:
-                    j += 1
-            for k in range(i, min(j, len(source))):
-                if source[k] != "\n":
-                    masked[k] = " "
-            i = j
-            continue
-        if source[i] == "#":
-            hashes = 0
-            while i + hashes < len(source) and source[i + hashes] == "#":
-                hashes += 1
-            quote = i + hashes
-            if quote < len(source) and source[quote] == '"':
-                triple = source.startswith('"""', quote)
-                closing = ('"""' if triple else '"') + ("#" * hashes)
-                end = source.find(closing, quote + 1)
-                end = len(source) if end < 0 else end + len(closing)
-                for j in range(i, end):
-                    if source[j] != "\n":
-                        masked[j] = " "
-                i = end
-                continue
-        if source[i] == '"':
-            triple = source.startswith('"""', i)
-            closing = '"""' if triple else '"'
-            if triple:
-                end = source.find(closing, i + len(closing))
-                end = len(source) if end < 0 else end + len(closing)
-            else:
-                end = i + 1
-                while end < len(source):
-                    if source[end] == "\\":
-                        end += 2
-                    elif source[end] == '"':
-                        end += 1
-                        break
-                    else:
-                        end += 1
-                end = min(end, len(source))
-            for j in range(i, end):
-                if source[j] != "\n":
-                    masked[j] = " "
-            i = end
-            continue
-        i += 1
-    return "".join(masked)
-
-
-def _extract_brace_block_b09(source: str, function_pattern: str) -> str:
-    """Return a function body after masking comments and literals, using balanced braces."""
-    masked = _mask_swift_comments_and_strings_b09(source)
-    match = re.search(function_pattern, masked)
-    assert match, f"未找到目标函数：{function_pattern}"
-    opening = masked.find("{", match.end())
-    assert opening >= 0, f"目标函数没有函数体：{function_pattern}"
-    depth = 0
-    for index in range(opening, len(masked)):
-        if masked[index] == "{":
-            depth += 1
-        elif masked[index] == "}":
-            depth -= 1
-            if depth == 0:
-                return masked[opening + 1:index]
-    raise AssertionError(f"目标函数的大括号未配对：{function_pattern}")
 
 
 def test_hc_b09_cloud_segments_reject_invalid_times():
@@ -1973,8 +1567,10 @@ def test_hc_b09_cloud_segments_reject_invalid_times():
     时这些检查会缺失且自测会变红。
     """
     cloud = (IOS / "Shared" / "CloudClient.swift").read_text(encoding="utf-8")
-    body = _extract_brace_block_b09(cloud, r"\bstatic\s+func\s+parse\s*\(")
-    validation = _extract_brace_block_b09(cloud, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(")
+    body = _extract_brace_block(cloud, r"\bstatic\s+func\s+parse\s*\(", keep_strings=False)
+    validation = _extract_brace_block(
+        cloud, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(", keep_strings=False
+    )
     assert re.search(r"guard\s+Self\.areValidSegmentTimes\s*\(", body), (
         "HC-B09 违反：CloudClient.parse 必须在映射 a0 前调用 areValidSegmentTimes。"
     )
@@ -2003,9 +1599,11 @@ def test_hc_b09_cloud_segments_reject_invalid_times():
     )
 
     def assert_hc_b09_shape(source: str) -> None:
-        parse_body = _extract_brace_block_b09(source, r"\bstatic\s+func\s+parse\s*\(")
-        helper_body = _extract_brace_block_b09(
-            source, r"\bstatic\s+func\s+areValidSegmentTimes\s*\("
+        parse_body = _extract_brace_block(
+            source, r"\bstatic\s+func\s+parse\s*\(", keep_strings=False
+        )
+        helper_body = _extract_brace_block(
+            source, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(", keep_strings=False
         )
         assert re.search(r"guard\s+Self\.areValidSegmentTimes\s*\(", parse_body)
         assert "segment.start >= previousStart" in helper_body
@@ -2024,6 +1622,7 @@ def test_hc_b09_cloud_segments_reject_invalid_times():
     mutated_start_always_true = cloud.replace("segment.start >= previousStart", "true", 1)
     with pytest.raises(AssertionError):
         assert_hc_b09_shape(mutated_start_always_true)
+
     selftest = (IOS / "Tests" / "CloudClientSelftest.swift").read_text(encoding="utf-8")
     selftest_without_comments = re.sub(r"//[^\n]*|/\*.*?\*/", "", selftest, flags=re.S)
     for marker in ["-0.1", "reversed", "1e309", "later", "earlier", "overlap"]:
@@ -2038,190 +1637,6 @@ def test_hc_b09_cloud_segments_reject_invalid_times():
     )
 
 
-def test_hc_b12_language_code_anchor_and_real_nonfinite_coverage():
-    """硬约束 HC-B12：语言码必须全串匹配，非有限时间必须覆盖真实校验分支。"""
-    node = (IOS / "Shared" / "NodeProtocol.swift").read_text(encoding="utf-8")
-    uncommented = _strip_swift_comments(node)
-    pattern = re.search(r'languageCodePattern\s*=\s*"([^"]+)"', uncommented)
-    assert pattern and pattern.group(1).endswith(r"\z") and "$" not in pattern.group(1), (
-        "HC-B12 违反：isValidLanguageCode 必须使用 \\z（或等价的全串匹配），不能以 $ 结尾。"
-    )
-
-    def assert_strict_anchor(source: str) -> None:
-        clean = _strip_swift_comments(source)
-        match = re.search(r'languageCodePattern\s*=\s*"([^"]+)"', clean)
-        assert match and match.group(1).endswith(r"\z") and "$" not in match.group(1)
-
-    mutated = node.replace(r")?\\z", r")?$", 1)
-    with pytest.raises(AssertionError):
-        assert_strict_anchor(mutated)
-
-    mutated_with_dollar_z = node.replace(r")?\\z", r")?$\\z", 1)
-    with pytest.raises(AssertionError):
-        assert_strict_anchor(mutated_with_dollar_z)
-
-    for source_name, marker in [
-        ("NodeSelftest.swift", "HC-B12：直接构造的非有限"),
-        ("CloudClientSelftest.swift", "HC-B12：直接构造的非有限"),
-    ]:
-        source = (IOS / "Tests" / source_name).read_text(encoding="utf-8")
-        assert marker in _strip_swift_comments(source), (
-            f"HC-B12 违反：{source_name} 缺少真实非有限值覆盖。"
-        )
-
-    cloud = (IOS / "Shared" / "CloudClient.swift").read_text(encoding="utf-8")
-    helper = _extract_brace_block_b09(cloud, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(")
-    assert "segment.start.isFinite" in helper and "segment.end.isFinite" in helper, (
-        "HC-B12 违反：纯校验函数必须包含 start/end 的 isFinite 分支。"
-    )
-    node_helper = _extract_function_body(node, "isValidFinalTime")
-    assert "a0.isFinite" in node_helper and "a1.isFinite" in node_helper, (
-        "HC-B12 违反：NodeEvent 纯校验函数必须包含 a0/a1 的 isFinite 分支。"
-    )
-
-
-def _swift_without_comments_and_strings(text: str, preserve_strings: bool = False) -> str:
-    """Keep Swift layout while blanking comments and string contents."""
-    out = list(text)
-    i = 0
-    state = "code"
-    block_depth = 0
-    while i < len(text):
-        if state == "code":
-            if text.startswith("//", i):
-                out[i:i + 2] = "  "
-                i += 2
-                state = "line_comment"
-            elif text.startswith("/*", i):
-                out[i:i + 2] = "  "
-                i += 2
-                block_depth = 1
-                state = "block_comment"
-            elif text[i] == '"':
-                if not preserve_strings:
-                    out[i] = " "
-                i += 1
-                state = "string"
-            else:
-                i += 1
-        elif state == "line_comment":
-            if text[i] == "\n":
-                state = "code"
-            else:
-                out[i] = " "
-            i += 1
-        elif state == "block_comment":
-            if text.startswith("/*", i):
-                out[i:i + 2] = "  "
-                block_depth += 1
-                i += 2
-            elif text.startswith("*/", i):
-                out[i:i + 2] = "  "
-                block_depth -= 1
-                i += 2
-                if block_depth == 0:
-                    state = "code"
-            else:
-                if not preserve_strings and text[i] != "\n":
-                    out[i] = " "
-                i += 1
-        else:
-            if text[i] == "\\":
-                if not preserve_strings:
-                    out[i] = " "
-                if i + 1 < len(text):
-                    if not preserve_strings and text[i + 1] != "\n":
-                        out[i + 1] = " "
-                    i += 2
-                else:
-                    i += 1
-            elif text[i] == '"':
-                if not preserve_strings:
-                    out[i] = " "
-                i += 1
-                state = "code"
-            else:
-                if not preserve_strings and text[i] != "\n":
-                    out[i] = " "
-                i += 1
-    return "".join(out)
-
-
-def _brace_block_at_b06(text: str, open_brace: int) -> str:
-    """Return the balanced block contents, using comment/string-free Swift."""
-    assert text[open_brace] == "{"
-    depth = 0
-    for index in range(open_brace, len(text)):
-        if text[index] == "{":
-            depth += 1
-        elif text[index] == "}":
-            depth -= 1
-            if depth == 0:
-                return text[open_brace + 1:index]
-    raise AssertionError("未找到配对的 Swift 大括号")
-
-
-def _extract_function_body(text: str, name: str) -> str:
-    clean = _swift_without_comments_and_strings(text)
-    match = re.search(rf"\b(?:static\s+)?func\s+{re.escape(name)}\s*\([^{{]*?\)\s*(?:async\s*)?(?:throws\s*)?(?:->[^{{]*)?\{{", clean)
-    assert match, f"未找到 Swift 函数 {name}()"
-    return _brace_block_at_b06(clean, clean.find("{", match.start()))
-
-
-def _extract_function_body_raw(text: str, name: str) -> str:
-    clean = _swift_without_comments_and_strings(text)
-    match = re.search(rf"\b(?:static\s+)?func\s+{re.escape(name)}\s*\([^{{]*?\)\s*(?:async\s*)?(?:throws\s*)?(?:->[^{{]*)?\{{", clean)
-    assert match, f"未找到 Swift 函数 {name}()"
-    open_brace = clean.find("{", match.start())
-    clean_body = _brace_block_at_b06(clean, open_brace)
-    close_brace = open_brace + 1 + len(clean_body)
-    return text[open_brace + 1:close_brace]
-
-
-def _extract_switch_case(text: str, label: str) -> str:
-    clean = _swift_without_comments_and_strings(text, preserve_strings=True)
-    case_matches = list(re.finditer(r"\bcase\b", clean))
-    for position, match in enumerate(case_matches):
-        original_tail = text[match.start():]
-        if not re.match(rf'case\s+"{re.escape(label)}"\s*:', original_tail):
-            continue
-        start = match.end()
-        end = case_matches[position + 1].start() if position + 1 < len(case_matches) else len(clean)
-        return _swift_without_comments_and_strings(text[start:end])
-    raise AssertionError(f"未找到 switch case {label!r}")
-
-
-def _count_marked_checks(text: str, marker: str) -> int:
-    """Count check(...) calls containing marker, ignoring comments."""
-    source = _swift_without_comments_and_strings(text, preserve_strings=True)
-    # Locate calls in the original source, but use a comment-free copy for nesting.
-    count = 0
-    for match in re.finditer(r"\bcheck\s*\(", source):
-        depth = 0
-        in_string = False
-        escaped = False
-        for index in range(match.end() - 1, len(source)):
-            char = source[index]
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == '"':
-                    in_string = False
-            elif char == '"':
-                in_string = True
-            elif char == "(":
-                depth += 1
-            elif char == ")":
-                depth -= 1
-                if depth == 0:
-                    if marker in source[match.start():index + 1]:
-                        count += 1
-                    break
-    return count
-
-
 def test_hc_b06_node_session_start_and_final_interval_guards():
     """硬约束 HC-B06：NodeSession 只能启动一次，final 时间必须是有限正序区间。
 
@@ -2230,7 +1645,7 @@ def test_hc_b06_node_session_start_and_final_interval_guards():
     """
     node_path = IOS / "Shared" / "NodeProtocol.swift"
     node = node_path.read_text(encoding="utf-8")
-    start = _extract_function_body(node, "start")
+    start = _extract_func_bodies(node, "start", keep_strings=False)[0]
     first_connection = min(
         (index for index in (start.find("URLSession("), start.find("webSocketTask(")) if index >= 0),
         default=-1,
@@ -2241,7 +1656,7 @@ def test_hc_b06_node_session_start_and_final_interval_guards():
     first_gate = re.search(r"guard\s+[^\n{]*!started\s+else\s*\{", start)
     assert first_lock >= 0 and first_gate, "HC-B06 违反：NodeSession.start 缺少可识别的首个锁区间。"
     guard_open = start.find("{", first_gate.start())
-    guard_close = guard_open + 1 + len(_brace_block_at_b06(start, guard_open))
+    guard_close = guard_open + 1 + len(_brace_block_at(start, guard_open))
     first_unlock = start.find("lock.unlock()", guard_close)
     assert first_unlock > first_lock, "HC-B06 违反：首个锁区间没有在闸门后解锁。"
     gate = start[first_lock:first_unlock]
@@ -2258,224 +1673,25 @@ def test_hc_b06_node_session_start_and_final_interval_guards():
 
     close_guards = list(re.finditer(r"guard\s+!closeNotified\s+else\s*\{", start))
     assert len(close_guards) >= 1, "HC-B06 违反：start() 缺少 closeNotified 二次交接 guard。"
-    close_guard_body = _brace_block_at_b06(start, start.find("{", close_guards[-1].start()))
+    close_guard_body = _brace_block_at(start, start.find("{", close_guards[-1].start()))
     assert "socket.cancel" in close_guard_body and "finishTasksAndInvalidate" in close_guard_body, (
         "HC-B06 违反：第二个 closeNotified 分支必须取消 socket 并结束 URLSession。"
     )
 
-    parse = _extract_function_body_raw(node, "parse")
+    parse = _extract_func_bodies(node, "parse")[0]
     final_case = _extract_switch_case(parse, "final")
     final_guard = re.search(r"guard\s+(.*?)\s+else\s*\{", final_case, re.S)
     assert final_guard, "HC-B06 违反：final 分支缺少真实 guard。"
     conditions = final_guard.group(1)
     assert "isValidFinalTime(" in conditions, "HC-B06 违反：final guard 必须调用 isValidFinalTime。"
-    validation = _extract_function_body(node, "isValidFinalTime")
+    validation = _extract_func_bodies(node, "isValidFinalTime", keep_strings=False)[0]
     for condition in ("a0.isFinite", "a1.isFinite", "a0 >= 0", "a1 >= a0"):
         assert condition in validation, f"HC-B06 违反：isValidFinalTime 缺少真实条件 {condition}。"
 
     selftest = (IOS / "Tests" / "NodeSelftest.swift").read_text(encoding="utf-8")
-    assert _count_marked_checks(selftest, "HC-B06") >= 6, (
+    assert _count_check_calls(selftest, "HC-B06") >= 6, (
         "HC-B06 违反：NodeSelftest 的 HC-B06 marker 必须落在实际 check(...) 调用中，不能只写注释。"
     )
-
-
-import pytest
-
-
-def _mask_swift_comments_and_strings_b07(source: str) -> str:
-    """Replace Swift comments/strings with spaces while preserving offsets."""
-    masked = list(source)
-    index = 0
-    in_line_comment = False
-    in_block_comment = False
-    block_depth = 0
-    in_string = False
-    multiline_string = False
-    escaped = False
-    while index < len(source):
-        char = source[index]
-        next_two = source[index:index + 2]
-        next_three = source[index:index + 3]
-        if in_line_comment:
-            if char == "\n":
-                in_line_comment = False
-            else:
-                masked[index] = " "
-            index += 1
-            continue
-        if in_block_comment:
-            if next_two == "/*":
-                block_depth += 1
-                masked[index:index + 2] = [" ", " "]
-                index += 2
-            elif next_two == "*/":
-                block_depth -= 1
-                masked[index:index + 2] = [" ", " "]
-                index += 2
-                if block_depth == 0:
-                    in_block_comment = False
-            else:
-                if char != "\n":
-                    masked[index] = " "
-                index += 1
-            continue
-        if in_string:
-            closes = next_three == '"""' if multiline_string else char == '"'
-            if closes and not escaped:
-                width = 3 if multiline_string else 1
-                masked[index:index + width] = [" "] * width
-                index += width
-                in_string = False
-                multiline_string = False
-            else:
-                if char != "\n":
-                    masked[index] = " "
-                escaped = char == "\\" and not escaped
-                if char != "\\":
-                    escaped = False
-                index += 1
-            continue
-        if next_two == "//":
-            masked[index:index + 2] = [" ", " "]
-            index += 2
-            in_line_comment = True
-        elif next_two == "/*":
-            masked[index:index + 2] = [" ", " "]
-            index += 2
-            in_block_comment = True
-            block_depth = 1
-        elif next_three == '"""':
-            masked[index:index + 3] = [" "] * 3
-            index += 3
-            in_string = True
-            multiline_string = True
-            escaped = False
-        elif char == '"':
-            masked[index] = " "
-            index += 1
-            in_string = True
-            multiline_string = False
-            escaped = False
-        else:
-            index += 1
-    return "".join(masked)
-
-
-def _extract_brace_block_b07(source: str, pattern: str) -> str:
-    """Extract a Swift brace block after *pattern*, ignoring comments/strings."""
-    masked = _mask_swift_comments_and_strings_b07(source)
-    match = re.search(pattern, masked)
-    assert match, f"HC-B07 违反：找不到应受约束的 Swift 区域：{pattern}。"
-    opening = masked.find("{", match.end())
-    assert opening >= 0, f"HC-B07 违反：Swift 区域没有函数体：{pattern}。"
-    depth = 0
-    for index in range(opening, len(masked)):
-        if masked[index] == "{":
-            depth += 1
-        elif masked[index] == "}":
-            depth -= 1
-            if depth == 0:
-                return masked[opening + 1:index]
-    raise AssertionError("HC-B07 违反：Swift 花括号不配对，无法确认约束范围。")
-
-
-def _mask_swift_comments(source: str) -> str:
-    """Replace Swift comments with spaces while preserving string literals."""
-    masked = list(source)
-    index = 0
-    in_line_comment = False
-    in_block_comment = False
-    block_depth = 0
-    in_string = False
-    multiline_string = False
-    escaped = False
-    while index < len(source):
-        char = source[index]
-        next_two = source[index:index + 2]
-        next_three = source[index:index + 3]
-        if in_line_comment:
-            if char == "\n":
-                in_line_comment = False
-            else:
-                masked[index] = " "
-            index += 1
-            continue
-        if in_block_comment:
-            if next_two == "/*":
-                block_depth += 1
-                masked[index:index + 2] = [" ", " "]
-                index += 2
-            elif next_two == "*/":
-                block_depth -= 1
-                masked[index:index + 2] = [" ", " "]
-                index += 2
-                if block_depth == 0:
-                    in_block_comment = False
-            else:
-                if char != "\n":
-                    masked[index] = " "
-                index += 1
-            continue
-        if in_string:
-            closes = next_three == '"""' if multiline_string else char == '"'
-            if closes and not escaped:
-                index += 3 if multiline_string else 1
-                in_string = False
-                multiline_string = False
-            else:
-                escaped = char == "\\" and not escaped
-                if char != "\\":
-                    escaped = False
-                index += 1
-            continue
-        if next_two == "//":
-            masked[index:index + 2] = [" ", " "]
-            index += 2
-            in_line_comment = True
-        elif next_two == "/*":
-            masked[index:index + 2] = [" ", " "]
-            index += 2
-            in_block_comment = True
-            block_depth = 1
-        elif next_three == '"""':
-            index += 3
-            in_string = True
-            multiline_string = True
-            escaped = False
-        elif char == '"':
-            index += 1
-            in_string = True
-            multiline_string = False
-            escaped = False
-        else:
-            index += 1
-    return "".join(masked)
-
-
-def _count_marked_check_calls(source: str, marker: str) -> int:
-    """Count check(...) calls containing marker, excluding commented-out calls."""
-    uncommented = _mask_swift_comments(source)
-    index = 0
-    count = 0
-    while True:
-        match = re.search(r"\bcheck\s*\(", uncommented[index:])
-        if not match:
-            return count
-        opening = index + match.end() - 1
-        depth = 0
-        close = None
-        for position in range(opening, len(uncommented)):
-            if uncommented[position] == "(":
-                depth += 1
-            elif uncommented[position] == ")":
-                depth -= 1
-                if depth == 0:
-                    close = position
-                    break
-        assert close is not None, "HC-B07 违反：自测里的 check(...) 括号不配对。"
-        if marker in uncommented[opening:close + 1]:
-            count += 1
-        index = close + 1
 
 
 def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
@@ -2487,10 +1703,12 @@ def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
     """
     source = (IOS / "Shared" / "QuotaLedger.swift").read_text(encoding="utf-8")
 
-    persist = _extract_brace_block_b07(source, r"private func persistLocked\(\) throws")
+    persist = _extract_brace_block(
+        source, r"private func persistLocked\(\) throws", keep_strings=False
+    )
     catch = re.search(r"catch\s*\{", persist)
     assert catch, "HC-B07 违反：persistLocked 没有 catch 分支记录持久化失败。"
-    catch_body = _extract_brace_block_b07(persist, r"catch\s*")
+    catch_body = _extract_brace_block(persist, r"catch\s*", keep_strings=False)
     throw = re.search(r"\bthrow\s+error\b", catch_body)
     assert throw, "HC-B07 违反：persistLocked catch 没有重新抛出原始持久化错误。"
     for pattern, message in [
@@ -2503,7 +1721,9 @@ def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
             f"HC-B07 违反：persistLocked catch {message}，且必须在 throw error 之前。"
         )
 
-    usage = _extract_brace_block_b07(source, r"private func usageLocked\(now: Date\)")
+    usage = _extract_brace_block(
+        source, r"private func usageLocked\(now: Date\)", keep_strings=False
+    )
     usage_match = re.search(
         r"usagePercent\s*:\s*persistenceFailed\s*\?\s*max\(\s*100\s*,\s*usagePercent\s*\)\s*:\s*usagePercent",
         usage,
@@ -2513,7 +1733,9 @@ def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
         "来源 bug 是落盘失败后内存额度仍被判定为可放行。"
     )
 
-    getter = _extract_brace_block_b07(source, r"var lastPersistError: Error\?\s*")
+    getter = _extract_brace_block(
+        source, r"var lastPersistError: Error\?\s*", keep_strings=False
+    )
     lock = re.search(r"\block\.lock\s*\(\s*\)", getter)
     read = re.search(r"\breturn\s+_lastPersistError\b", getter)
     unlock = re.search(r"\block\.unlock\s*\(\s*\)", getter)
@@ -2538,8 +1760,12 @@ def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
             "来源 bug 是先算 usage 再落盘。"
         )
 
-    route = _extract_brace_block_b07(source, r"func routeEvent\(at now: Date = Date\(\)\) -> RouteEvent")
-    take = _extract_brace_block_b07(source, r"func takeConfirmedReset\(at now: Date = Date\(\)\) -> Double\?")
+    route = _extract_brace_block(
+        source, r"func routeEvent\(at now: Date = Date\(\)\) -> RouteEvent", keep_strings=False
+    )
+    take = _extract_brace_block(
+        source, r"func takeConfirmedReset\(at now: Date = Date\(\)\) -> Double\?", keep_strings=False
+    )
     assert_return_clamps_after_persist(route, "routeEvent", expected=2)
     assert_return_clamps_after_persist(take, "takeConfirmedReset", expected=1)
 
@@ -2556,153 +1782,147 @@ def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
     )
     with pytest.raises(AssertionError, match="HC-B07 违反"):
         assert_return_clamps_after_persist(
-            _mask_swift_comments(route_comment_clamp), "routeEvent comment mutation", expected=2
+            _swift_mask(route_comment_clamp), "routeEvent comment mutation", expected=2
         )
 
     selftest = (IOS / "Tests" / "QuotaLedgerSelftest.swift").read_text(encoding="utf-8")
-    assert _count_marked_check_calls(selftest, "HC-B07") == 5, (
+    assert _count_check_calls(selftest, "HC-B07") == 5, (
         "HC-B07 违反：QuotaLedgerSelftest 必须有 5 个含 HC-B07 的 check(...) 调用，注释里的 marker 不计数。"
     )
 
 
-def test_hc_b16_node_events_reject_invalid_ids_and_blank_text():
-    """硬约束 HC-B16：节点事件解析必须拒绝非法句子 ID 和空白文本。
+def test_hc_b26_hc_u05_rejects_function_scope_mutations(tmp_path, monkeypatch):
+    """来源 bug：HC-U05 的 80 字符启发式会被注释诱饵或长签名绕过；必须按函数体判定。"""
+    source = (IOS / "RSiOS" / "MicCapture.swift").read_text(encoding="utf-8")
+    mutations = [
+        ("nonisolated static", source.replace("private nonisolated static func installIngestTap", "private static func installIngestTap", 1)),
+        ("comment decoy", source.replace(
+            "private nonisolated static func installIngestTap", "private static func installIngestTap", 1
+        ).replace(
+            "inputNode.installTap(", "/* nonisolated static func decoy() */ inputNode.installTap(", 1
+        )),
+    ]
+    module_globals = test_hc_u05_audio_tap_closures_are_not_main_actor_isolated.__globals__
+    for label, mutated in mutations:
+        root = tmp_path / label.replace(" ", "_")
+        mic = root / "ios" / "RSiOS" / "MicCapture.swift"
+        mic.parent.mkdir(parents=True)
+        mic.write_text(mutated, encoding="utf-8")
+        monkeypatch.setitem(module_globals, "ROOT", root)
+        monkeypatch.setitem(module_globals, "IOS", root / "ios")
+        with pytest.raises(AssertionError, match="HC-U05"):
+            test_hc_u05_audio_tap_closures_are_not_main_actor_isolated()
 
-    来源 bug：NodeProtocol.swift 只检查 id/text 的基础类型，0/负 id 与空白字幕会进入显示链路。
-    必须怎么改：统一要求 id >= 1；final/translation 的 text trim 后必须非空，并在解析层拒绝。
+
+def test_hc_b27_hc_u11_requires_both_stable_keys(tmp_path, monkeypatch):
+    """来源 bug：HC-U11 只禁 offset，必须同时要求 LiveCaptionsView 的 key 与卡片的 element.key。"""
+    files = {
+        "LiveCaptionsView.swift": (IOS / "RSiOS" / "LiveCaptionsView.swift").read_text(encoding="utf-8"),
+        "SubtitleCardView.swift": (IOS / "RSiOS" / "SubtitleCardView.swift").read_text(encoding="utf-8"),
+        "LiveFeed.swift": (IOS / "RSiOS" / "LiveFeed.swift").read_text(encoding="utf-8"),
+        "LivePage.swift": (IOS / "RSiOS" / "Pages" / "LivePage.swift").read_text(encoding="utf-8"),
+    }
+    mutations = [
+        ("live id", "LiveCaptionsView.swift", r"id: \.key", r"id: \.id"),
+        ("card id", "SubtitleCardView.swift", r"id: \.element.key", r"id: \.element.id"),
+    ]
+    module_globals = test_hc_u11_captions_scroll_with_stable_identity.__globals__
+    for label, filename, old, new in mutations:
+        root = tmp_path / label.replace(" ", "_")
+        for name, text in files.items():
+            destination = root / "ios" / "RSiOS" / (Path("Pages") / name if name == "LivePage.swift" else name)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(text.replace(old, new, 1) if name == filename else text, encoding="utf-8")
+        monkeypatch.setitem(module_globals, "ROOT", root)
+        monkeypatch.setitem(module_globals, "IOS", root / "ios")
+        with pytest.raises(AssertionError, match="HC-U11"):
+            test_hc_u11_captions_scroll_with_stable_identity()
+
+
+def test_hc_b12_language_code_anchor_and_real_nonfinite_coverage():
+    """硬约束 HC-B12：语言码必须全串匹配，非有限时间必须覆盖真实校验分支。"""
+    node = (IOS / "Shared" / "NodeProtocol.swift").read_text(encoding="utf-8")
+    # 字符串字面量里的正则模式需要 keep_strings=True 才能保留
+    uncommented = _swift_mask(node, keep_strings=True)
+    pattern = re.search(r'languageCodePattern\s*=\s*"([^"]+)"', uncommented)
+    assert pattern and pattern.group(1).endswith(r"\z") and "$" not in pattern.group(1), (
+        "HC-B12 违反：isValidLanguageCode 必须使用 \\z（或等价的全串匹配），不能以 $ 结尾。"
+    )
+
+    def assert_strict_anchor(source: str) -> None:
+        clean = _swift_mask(source, keep_strings=True)
+        match = re.search(r'languageCodePattern\s*=\s*"([^"]+)"', clean)
+        assert match and match.group(1).endswith(r"\z") and "$" not in match.group(1)
+
+    mutated = node.replace(r")?\\z", r")?$", 1)
+    with pytest.raises(AssertionError):
+        assert_strict_anchor(mutated)
+
+    mutated_with_dollar_z = node.replace(r")?\\z", r")?$\\z", 1)
+    with pytest.raises(AssertionError):
+        assert_strict_anchor(mutated_with_dollar_z)
+
+    for source_name, marker in [
+        ("NodeSelftest.swift", "HC-B12：直接构造的非有限"),
+        ("CloudClientSelftest.swift", "HC-B12：直接构造的非有限"),
+    ]:
+        source = (IOS / "Tests" / source_name).read_text(encoding="utf-8")
+        assert marker in _swift_mask(source, keep_strings=True), (
+            f"HC-B12 违反：{source_name} 缺少真实非有限值覆盖。"
+        )
+
+    cloud = (IOS / "Shared" / "CloudClient.swift").read_text(encoding="utf-8")
+    helper = _extract_brace_block(
+        cloud, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(", keep_strings=False
+    )
+    assert "segment.start.isFinite" in helper and "segment.end.isFinite" in helper, (
+        "HC-B12 违反：纯校验函数必须包含 start/end 的 isFinite 分支。"
+    )
+    node_helper = _extract_func_bodies(node, "isValidFinalTime", keep_strings=False)[0]
+    assert "a0.isFinite" in node_helper and "a1.isFinite" in node_helper, (
+        "HC-B12 违反：NodeEvent 纯校验函数必须包含 a0/a1 的 isFinite 分支。"
+    )
+
+
+def test_hc_b13_darwin_notification_cannot_revive_stale_broadcast():
+    """硬约束 HC-B13：Darwin 状态通知只能唤醒 refresh，不能把过期广播续命。
+
+    来源 bug：旧通知延迟投递或广播结束后仍投递时，回调先用 now() 覆盖
+    lastStatusUpdate，再 refresh()；这会持续占住 CaptureArbiter 的 12 秒窗口。
+    必须怎么做：回调先后只保留诊断计数与 refresh()；lastStatusUpdate 只能在
+    refresh() 成功读到且发现持久化 updated_at 前进时更新。行为覆盖时间戳不变和前进。
     """
-    raw = (IOS / "Shared" / "NodeProtocol.swift").read_text(encoding="utf-8")
-
-    def assert_shape(source: str) -> None:
-        clean = _blank_swift_comments(source)
-        parse = _extract_brace_block(clean, r"static func parse\(_ text: String\) -> NodeEvent\?")
-        int_value = _extract_brace_block(clean, r"private static func intValue\(_ value: Any\?\)")
-        assert re.search(r"double\s*>=\s*1", int_value), (
-            "HC-B16 违反：intValue 必须在数值转换前拒绝 id < 1。"
-        )
-        assert re.search(r"let int\s*=\s*Int\(exactly:\s*double\)", int_value), (
-            "HC-B16 违反：intValue 的整数转换结构不真实或被移除。"
-        )
-        final_case = parse[parse.index('case "final":'):parse.index('case "translation":')]
-        translation_case = parse[parse.index('case "translation":'):parse.index('case "status":')]
-        for label, case_body in [("final", final_case), ("translation", translation_case)]:
-            assert "trimmingCharacters(in: .whitespacesAndNewlines)" in case_body, (
-                f"HC-B16 违反：{label} 文本必须先 trim 再判断非空。"
-            )
-            assert re.search(r"!text\.isEmpty", case_body), (
-                f"HC-B16 违反：{label} 文本必须拒绝 trim 后的空字符串。"
-            )
-
-    assert_shape(raw)
-    mutated_comment = raw.replace(
-        "trimmingCharacters(in: .whitespacesAndNewlines)",
-        "/* trimmingCharacters(in: .whitespacesAndNewlines) */",
-        1,
+    feed_text = (IOS / "RSiOS" / "LiveFeed.swift").read_text(encoding="utf-8")
+    feed_code = _swift_mask(feed_text, keep_strings=False)
+    register_body = _extract_brace_block(
+        feed_code, r"\bprivate\s+func\s+registerDarwinNotifications\s*\(\s*\)\s*\{"
     )
-    with pytest.raises(AssertionError, match="HC-B16 违反"):
-        assert_shape(mutated_comment)
-    mutated_always_true = raw.replace("!text.isEmpty", "true", 1)
-    with pytest.raises(AssertionError, match="HC-B16 违反"):
-        assert_shape(mutated_always_true)
-
-    selftest = (IOS / "Tests" / "NodeSelftest.swift").read_text(encoding="utf-8")
-    assert _count_marked_check_calls(selftest, "HC-B16") == 4, (
-        "HC-B16 违反：NodeSelftest 必须有 4 个实际带 HC-B16 的 check(...) 拒绝用例。"
+    callback_header = r"CFNotificationCenterAddObserver\(center,\s*observer,\s*\{"
+    status_callback = next(
+        (
+            _extract_brace_block(register_body[match.start():], callback_header)
+            for match in re.finditer(callback_header, register_body)
+            if "statusNotificationCount" in _extract_brace_block(register_body[match.start():], callback_header)
+        ),
+        None,
+    )
+    assert status_callback is not None, "HC-B13 违反：找不到 Darwin 状态通知回调。"
+    assert "feed.refresh()" in status_callback, (
+        "HC-B13 违反：Darwin 状态回调没有调用 refresh()，持久化 updated_at 变化无法及时生效。"
+    )
+    assert not re.search(r"lastStatusUpdate\s*=|lastStatusUpdate\s*\.", status_callback), (
+        "HC-B13 违反：Darwin 状态回调直接改 lastStatusUpdate，会把过期通知伪装成新写入。"
+    )
+    count = re.search(r"statusNotificationCount\s*\+=\s*1", status_callback)
+    refresh = re.search(r"feed\.refresh\(\)", status_callback)
+    assert count and refresh and count.start() < refresh.start(), (
+        "HC-B13 违反：状态通知回调必须在同一主线程闭包中先计数、再 refresh。"
     )
 
-
-def test_hc_b17_pairing_links_reject_nonstandard_path_and_fragment():
-    """硬约束 HC-B17：配对链接预填和解析必须限制 path，并拒绝 fragment。
-
-    来源 bug：PairingLink.swift 只校验 scheme/host，非标准深链接可进入配对确认和 Keychain 写入链路。
-    必须怎么改：prefillText 与 parse 都要求 path 为空或 `/`，且 fragment 必须为 nil。
-    """
-    raw = (IOS / "Shared" / "PairingLink.swift").read_text(encoding="utf-8")
-
-    def assert_shape(source: str) -> None:
-        clean = _blank_swift_comments(source)
-        prefill = _extract_brace_block(clean, r"static func prefillText\(for url: URL\)")
-        parse = _extract_brace_block(clean, r"static func parse\(_ string: String\) -> NodeConfig\?")
-        prefill_return = prefill.index("return url.absoluteString")
-        assert "(url.path.isEmpty || url.path == \"/\")" in prefill[:prefill_return], (
-            "HC-B17 违反：prefillText 缺少空 path 或 `/` 的边界校验。"
-        )
-        assert "url.fragment == nil" in prefill[:prefill_return], (
-            "HC-B17 违反：prefillText 缺少 fragment 拒绝。"
-        )
-        query_items = parse.index("let queryItems")
-        assert "(components.path.isEmpty || components.path == \"/\")" in parse[:query_items], (
-            "HC-B17 违反：parse 缺少空 path 或 `/` 的边界校验。"
-        )
-        assert "components.fragment == nil" in parse[:query_items], (
-            "HC-B17 违反：parse 缺少 fragment 拒绝。"
-        )
-
-    assert_shape(raw)
-    mutated_comment = raw.replace(
-        '(url.path.isEmpty || url.path == "/")',
-        '/* (url.path.isEmpty || url.path == "/") */',
-        1,
-    )
-    with pytest.raises(AssertionError, match="HC-B17"):
-        assert_shape(mutated_comment)
-    mutated_always_true = raw.replace(
-        '(components.path.isEmpty || components.path == "/")',
-        "true",
-        1,
-    )
-    with pytest.raises(AssertionError, match="HC-B17"):
-        assert_shape(mutated_always_true)
-
-    selftest = (IOS / "Tests" / "PairingSelftest.swift").read_text(encoding="utf-8")
-    assert _count_marked_check_calls(selftest, "HC-B17") == 4, (
-        "HC-B17 违反：PairingSelftest 必须分别覆盖 prefill/parse 的 path 与 fragment 拒绝。"
-    )
-
-
-def test_hc_b21_integer_boundaries_use_exact_conversion_without_trap():
-    """硬约束 HC-B21：节点帧和额度头的 Double→Int 转换必须 exact，不能在边界 trap。
-
-    来源 bug：Double(Int.max) 是 2^63，旧实现的范围 guard 放行后执行 Int(double) 会崩溃。
-    必须怎么改：NodeProtocol.intValue 与 QuotaLedger.remainingRequests 的 NSNumber 分支都使用
-    Int(exactly: double)，并保留字符串分支的 Int(String) 解析。
-    """
-    node_raw = (IOS / "Shared" / "NodeProtocol.swift").read_text(encoding="utf-8")
-    quota_raw = (IOS / "Shared" / "QuotaLedger.swift").read_text(encoding="utf-8")
-
-    def assert_shape(node_source: str, quota_source: str) -> None:
-        node_clean = _blank_swift_comments(node_source)
-        quota_clean = _blank_swift_comments(quota_source)
-        node_body = _extract_brace_block(node_clean, r"private static func intValue\(_ value: Any\?\)")
-        quota_body = _extract_brace_block(
-            quota_clean, r"static func remainingRequests\(from headers: \[AnyHashable: Any\]\)"
-        )
-        for label, body in [("NodeProtocol.intValue", node_body), ("QuotaLedger.remainingRequests", quota_body)]:
-            assert "let int = Int(exactly: double)" in body, (
-                f"HC-B21 违反：{label} 必须使用 Int(exactly: double) 防止 2^63 边界 trap。"
-            )
-            assert "return int" in body, f"HC-B21 违反：{label} 未返回 exact 转换结果。"
-            assert "return Int(double)" not in body, f"HC-B21 违反：{label} 仍存在不安全的 Int(double)。"
-
-    assert_shape(node_raw, quota_raw)
-    mutated_comment = node_raw.replace(
-        "let int = Int(exactly: double)",
-        "/* let int = Int(exactly: double) */",
-        1,
-    )
-    with pytest.raises(AssertionError, match="HC-B21"):
-        assert_shape(mutated_comment, quota_raw)
-    mutated_direct_cast = quota_raw.replace("let int = Int(exactly: double)", "let int = Int(double)", 1)
-    with pytest.raises(AssertionError, match="HC-B21"):
-        assert_shape(node_raw, mutated_direct_cast)
-
-    node_selftest = (IOS / "Tests" / "NodeSelftest.swift").read_text(encoding="utf-8")
-    quota_selftest = (IOS / "Tests" / "QuotaLedgerSelftest.swift").read_text(encoding="utf-8")
-    assert _count_marked_check_calls(node_selftest, "HC-B21") == 4, (
-        "HC-B21 违反：NodeSelftest 必须有 Int.max、Int.max-1、2^63、2^63+1 四个边界用例。"
-    )
-    assert _count_marked_check_calls(quota_selftest, "HC-B21") == 4, (
-        "HC-B21 违反：QuotaLedgerSelftest 必须有 NSNumber 的四个边界用例。"
+    selftest = (IOS / "Tests" / "LiveFeedSelftest.swift").read_text(encoding="utf-8")
+    assert _count_check_calls(selftest, "HC-B13") >= 2, (
+        "HC-B13 违反：LiveFeedSelftest 必须有至少 2 个真正带 HC-B13 的 check( 调用，"
+        "分别覆盖持久化时间戳未变与前进。"
     )
 
 
@@ -2717,7 +1937,7 @@ def test_hc_b14_shared_store_migration_failure_retries_in_process():
     分支重试删除；SharedStoreSelftest 需覆盖 HC-B14 写失败重试与删失败重试断言。
     """
     store_text = (IOS / "Shared" / "SharedStore.swift").read_text(encoding="utf-8")
-    store_code = _blank_swift_comments(store_text)
+    store_code = _swift_mask(store_text, keep_strings=False)
 
     read_body = _extract_brace_block(
         store_code, r"public\s+func\s+read\s*\(\s*key\s*:\s*String\s*\)\s*->\s*String\?\s*\{"
@@ -2801,20 +2021,105 @@ def test_hc_b14_shared_store_migration_failure_retries_in_process():
     )
 
     selftest_text = (IOS / "Tests" / "SharedStoreSelftest.swift").read_text(encoding="utf-8")
-    selftest_code = _blank_swift_comments(selftest_text)
-    b14_checks = 0
-    pos = 0
-    while True:
-        match = re.search(r"\bcheck\s*\(", selftest_code[pos:])
-        if not match:
-            break
-        open_idx = pos + match.end() - 1
-        close_idx = _skip_balanced(selftest_code, open_idx, "(", ")")
-        if "HC-B14" in selftest_code[open_idx:close_idx]:
-            b14_checks += 1
-        pos = close_idx
-    assert b14_checks >= 10, (
-        f"HC-B14 违反：SharedStoreSelftest.swift 至少应有 10 个带 HC-B14 标记的 check( 断言，实际仅 {b14_checks} 个。"
+    assert _count_check_calls(selftest_text, "HC-B14") >= 10, (
+        f"HC-B14 违反：SharedStoreSelftest.swift 至少应有 10 个带 HC-B14 标记的 check( 断言，实际仅 {_count_check_calls(selftest_text, 'HC-B14')} 个。"
+    )
+
+
+def test_hc_b16_node_events_reject_invalid_ids_and_blank_text():
+    """硬约束 HC-B16：节点事件解析必须拒绝非法句子 ID 和空白文本。
+
+    来源 bug：NodeProtocol.swift 只检查 id/text 的基础类型，0/负 id 与空白字幕会进入显示链路。
+    必须怎么改：统一要求 id >= 1；final/translation 的 text trim 后必须非空，并在解析层拒绝。
+    """
+    raw = (IOS / "Shared" / "NodeProtocol.swift").read_text(encoding="utf-8")
+
+    def assert_shape(source: str) -> None:
+        # 保留字符串字面量以便匹配 case 标签
+        clean = _swift_mask(source, keep_strings=True)
+        parse = _extract_brace_block(clean, r"static func parse\(_ text: String\) -> NodeEvent\?")
+        int_value = _extract_brace_block(clean, r"private static func intValue\(_ value: Any\?\)")
+        assert re.search(r"double\s*>=\s*1", int_value), (
+            "HC-B16 违反：intValue 必须在数值转换前拒绝 id < 1。"
+        )
+        assert re.search(r"let int\s*=\s*Int\(exactly:\s*double\)", int_value), (
+            "HC-B16 违反：intValue 的整数转换结构不真实或被移除。"
+        )
+        final_case = parse[parse.index('case "final":'):parse.index('case "translation":')]
+        translation_case = parse[parse.index('case "translation":'):parse.index('case "status":')]
+        for label, case_body in [("final", final_case), ("translation", translation_case)]:
+            assert "trimmingCharacters(in: .whitespacesAndNewlines)" in case_body, (
+                f"HC-B16 违反：{label} 文本必须先 trim 再判断非空。"
+            )
+            assert re.search(r"!text\.isEmpty", case_body), (
+                f"HC-B16 违反：{label} 文本必须拒绝 trim 后的空字符串。"
+            )
+
+    assert_shape(raw)
+    mutated_comment = raw.replace(
+        "trimmingCharacters(in: .whitespacesAndNewlines)",
+        "/* trimmingCharacters(in: .whitespacesAndNewlines) */",
+        1,
+    )
+    with pytest.raises(AssertionError, match="HC-B16 违反"):
+        assert_shape(mutated_comment)
+    mutated_always_true = raw.replace("!text.isEmpty", "true", 1)
+    with pytest.raises(AssertionError, match="HC-B16 违反"):
+        assert_shape(mutated_always_true)
+
+    selftest = (IOS / "Tests" / "NodeSelftest.swift").read_text(encoding="utf-8")
+    assert _count_check_calls(selftest, "HC-B16") == 4, (
+        "HC-B16 违反：NodeSelftest 必须有 4 个实际带 HC-B16 的 check(...) 拒绝用例。"
+    )
+
+
+def test_hc_b17_pairing_links_reject_nonstandard_path_and_fragment():
+    """硬约束 HC-B17：配对链接预填和解析必须限制 path，并拒绝 fragment。
+
+    来源 bug：PairingLink.swift 只校验 scheme/host，非标准深链接可进入配对确认和 Keychain 写入链路。
+    必须怎么改：prefillText 与 parse 都要求 path 为空或 `/`，且 fragment 必须为 nil。
+    """
+    raw = (IOS / "Shared" / "PairingLink.swift").read_text(encoding="utf-8")
+
+    def assert_shape(source: str) -> None:
+        # 保留字符串字面量以便匹配 "/" 等字面量
+        clean = _swift_mask(source, keep_strings=True)
+        prefill = _extract_brace_block(clean, r"static func prefillText\(for url: URL\)")
+        parse = _extract_brace_block(clean, r"static func parse\(_ string: String\) -> NodeConfig\?")
+        prefill_return = prefill.index("return url.absoluteString")
+        assert "(url.path.isEmpty || url.path == \"/\")" in prefill[:prefill_return], (
+            "HC-B17 违反：prefillText 缺少空 path 或 `/` 的边界校验。"
+        )
+        assert "url.fragment == nil" in prefill[:prefill_return], (
+            "HC-B17 违反：prefillText 缺少 fragment 拒绝。"
+        )
+        query_items = parse.index("let queryItems")
+        assert "(components.path.isEmpty || components.path == \"/\")" in parse[:query_items], (
+            "HC-B17 违反：parse 缺少空 path 或 `/` 的边界校验。"
+        )
+        assert "components.fragment == nil" in parse[:query_items], (
+            "HC-B17 违反：parse 缺少 fragment 拒绝。"
+        )
+
+    assert_shape(raw)
+    mutated_comment = raw.replace(
+        '(url.path.isEmpty || url.path == "/")',
+        '/* (url.path.isEmpty || url.path == "/") */',
+        1,
+    )
+    with pytest.raises(AssertionError, match="HC-B17"):
+        assert_shape(mutated_comment)
+    mutated_always_true = raw.replace(
+        '(components.path.isEmpty || components.path == "/")',
+        "true",
+        1,
+    )
+    with pytest.raises(AssertionError, match="HC-B17"):
+        assert_shape(mutated_always_true)
+
+    selftest = (IOS / "Tests" / "PairingSelftest.swift").read_text(encoding="utf-8")
+    assert _count_check_calls(selftest, "HC-B17") == 4, (
+        "HC-B17 违反：PairingSelftest 必须分别覆盖 prefill/parse 的 path 与 fragment 拒绝。"
     )
 
 
@@ -2832,7 +2137,7 @@ def test_hc_b19_cloud_fallback_tracks_local_and_recovers_to_node():
     selftest = (IOS / "Tests" / "AutoFallbackSelftest.swift").read_text(encoding="utf-8")
 
     def assert_structure(swift_source: str, label: str) -> None:
-        masked = _blank_swift_comments(swift_source)
+        masked = _swift_mask(swift_source, keep_strings=False)
         fallback = _extract_brace_block(masked, r"private mutating func fallbackFromCloud\(\)")
         node_case_start = fallback.index("case .node:")
         local_case_start = fallback.index("case .local:")
@@ -2863,7 +2168,7 @@ def test_hc_b19_cloud_fallback_tracks_local_and_recovers_to_node():
         )
 
     assert_structure(source, "当前实现")
-    assert _count_marked_check_calls(selftest, "HC-B19") == 2, (
+    assert _count_check_calls(selftest, "HC-B19") == 2, (
         "HC-B19 违反：AutoFallbackSelftest 必须恰有 2 个带 HC-B19 的 check(...) 调用；"
         "只计算真实调用，注释/字符串中的 marker 不计数。"
     )
@@ -2881,6 +2186,52 @@ def test_hc_b19_cloud_fallback_tracks_local_and_recovers_to_node():
     always_true_guard = source.replace("guard usingLocal else", "guard true else", 1)
     with pytest.raises(AssertionError, match="HC-B19 违反"):
         assert_structure(always_true_guard, "恢复条件改成永真")
+
+
+def test_hc_b21_integer_boundaries_use_exact_conversion_without_trap():
+    """硬约束 HC-B21：节点帧和额度头的 Double→Int 转换必须 exact，不能在边界 trap。
+
+    来源 bug：Double(Int.max) 是 2^63，旧实现的范围 guard 放行后执行 Int(double) 会崩溃。
+    必须怎么改：NodeProtocol.intValue 与 QuotaLedger.remainingRequests 的 NSNumber 分支都使用
+    Int(exactly: double)，并保留字符串分支的 Int(String) 解析。
+    """
+    node_raw = (IOS / "Shared" / "NodeProtocol.swift").read_text(encoding="utf-8")
+    quota_raw = (IOS / "Shared" / "QuotaLedger.swift").read_text(encoding="utf-8")
+
+    def assert_shape(node_source: str, quota_source: str) -> None:
+        node_clean = _swift_mask(node_source, keep_strings=False)
+        quota_clean = _swift_mask(quota_source, keep_strings=False)
+        node_body = _extract_brace_block(node_clean, r"private static func intValue\(_ value: Any\?\)")
+        quota_body = _extract_brace_block(
+            quota_clean, r"static func remainingRequests\(from headers: \[AnyHashable: Any\]\)"
+        )
+        for label, body in [("NodeProtocol.intValue", node_body), ("QuotaLedger.remainingRequests", quota_body)]:
+            assert "let int = Int(exactly: double)" in body, (
+                f"HC-B21 违反：{label} 必须使用 Int(exactly: double) 防止 2^63 边界 trap。"
+            )
+            assert "return int" in body, f"HC-B21 违反：{label} 未返回 exact 转换结果。"
+            assert "return Int(double)" not in body, f"HC-B21 违反：{label} 仍存在不安全的 Int(double)。"
+
+    assert_shape(node_raw, quota_raw)
+    mutated_comment = node_raw.replace(
+        "let int = Int(exactly: double)",
+        "/* let int = Int(exactly: double) */",
+        1,
+    )
+    with pytest.raises(AssertionError, match="HC-B21"):
+        assert_shape(mutated_comment, quota_raw)
+    mutated_direct_cast = quota_raw.replace("let int = Int(exactly: double)", "let int = Int(double)", 1)
+    with pytest.raises(AssertionError, match="HC-B21"):
+        assert_shape(node_raw, mutated_direct_cast)
+
+    node_selftest = (IOS / "Tests" / "NodeSelftest.swift").read_text(encoding="utf-8")
+    quota_selftest = (IOS / "Tests" / "QuotaLedgerSelftest.swift").read_text(encoding="utf-8")
+    assert _count_check_calls(node_selftest, "HC-B21") == 4, (
+        "HC-B21 违反：NodeSelftest 必须有 Int.max、Int.max-1、2^63、2^63+1 四个边界用例。"
+    )
+    assert _count_check_calls(quota_selftest, "HC-B21") == 4, (
+        "HC-B21 违反：QuotaLedgerSelftest 必须有 NSNumber 的四个边界用例。"
+    )
 
 
 def test_hc_b25_live_activity_restarts_after_dismissal():
@@ -2905,8 +2256,8 @@ def test_hc_b25_live_activity_restarts_after_dismissal():
         "HC-B25 违反：缺少纯状态机 ios/RSiOS/App/LiveActivityTracker.swift。"
     )
 
-    controller = _blank_swift_comments(controller_path.read_text(encoding="utf-8"))
-    tracker = _blank_swift_comments(tracker_path.read_text(encoding="utf-8"))
+    controller = _swift_mask(controller_path.read_text(encoding="utf-8"), keep_strings=False)
+    tracker = _swift_mask(tracker_path.read_text(encoding="utf-8"), keep_strings=False)
 
     init_body = _extract_brace_block(controller, r"\binit\s*\([^)]*\)\s*\{")
     assert "Activity<SubtitleActivityAttributes>.activities" in init_body, (
@@ -3022,7 +2373,7 @@ def test_hc_b25_live_activity_restarts_after_dismissal():
     selftest_path = IOS / "Tests" / "LiveActivitySelftest.swift"
     assert selftest_path.is_file(), "HC-B25 违反：缺少 ios/Tests/LiveActivitySelftest.swift 行为自测。"
     selftest_raw = selftest_path.read_text(encoding="utf-8")
-    assert _count_marked_check_calls(selftest_raw, "HC-B25") >= 6, (
+    assert _count_check_calls(selftest_raw, "HC-B25") >= 6, (
         "HC-B25 违反：LiveActivitySelftest 必须有至少 6 个含 HC-B25 的 check(...) 调用，注释里的 marker 不计数。"
     )
 
@@ -3040,3 +2391,35 @@ def test_hc_b25_live_activity_restarts_after_dismissal():
     assert ".tmp/liveactivityselftest" in run_selftest_code, (
         "HC-B25 违反：run-selftest.sh 未执行 liveactivityselftest。"
     )
+
+
+def test_hc_b28_extractors_can_hide_string_literals():
+    """硬约束 HC-B28：约束检查提取 Swift 函数体时必须能同时遮掉字符串字面量。
+
+    来源 bug：统一后的 _extract_brace_block / _extract_func_bodies 默认保留字符串字面量，
+    约束检查里把 `a0.isFinite` 换成 `!"a0.isFinite".isEmpty` 时旧测试仍会变红，新测试
+    却因为字符串里的诱饵也能命中而保持绿色；注释里的代码同样不能算数。
+    必须怎么做：约束检查调用这两个 helper 时传 keep_strings=False，返回体里的注释和
+    字符串都遮成空格、只有真实代码可见；字符串内含 `}` 时花括号定位仍走遮掉字符串的
+    掩码，函数体不得被截断。
+    """
+    snippet = """
+func target() {
+    realFiniteCheck()
+    // fakeCommentCheck()
+    /* blockCommentCheck() */
+    let decoy = "fakeStringCheck() } stillString"
+    afterStringBrace()
+}
+"""
+    block = _extract_brace_block(snippet, r"\bfunc\s+target\s*\(", keep_strings=False)
+    bodies = _extract_func_bodies(snippet, "target", keep_strings=False)
+    assert len(bodies) == 1, "HC-B28 违反：按函数名提取应只得到一个 target 函数体。"
+    for body in (block, bodies[0]):
+        assert "realFiniteCheck()" in body and "afterStringBrace()" in body, (
+            "HC-B28 违反：keep_strings=False 时真实代码必须可见，字符串里的 `}` 不得截断函数体。"
+        )
+        for decoy in ("fakeCommentCheck", "blockCommentCheck", "fakeStringCheck"):
+            assert decoy not in body, (
+                f"HC-B28 违反：keep_strings=False 时注释/字符串里的 {decoy} 必须被遮成空格。"
+            )
