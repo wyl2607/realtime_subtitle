@@ -6,6 +6,8 @@
 import plistlib
 import re
 from pathlib import Path
+
+import pytest
 ROOT = Path(__file__).resolve().parents[1]
 IOS = ROOT / "ios"
 SOURCE_DIRS = ["RSiOS", "Engine", "Shared", "RSBroadcast", "RSLiveActivity"]
@@ -87,10 +89,18 @@ def _brace_block_at(masked: str, open_brace: int) -> str:
     return masked[open_brace + 1:end - 1]
 
 
-def _extract_brace_block(source: str, header_pattern: str, *, start: int = 0) -> str:
-    """按 header 正则取第一个 Swift 花括号块，隐藏注释并保留字符串。"""
+def _extract_brace_block(
+    source: str, header_pattern: str, *, start: int = 0, keep_strings: bool = True
+) -> str:
+    """按 header 正则取第一个 Swift 花括号块。
+
+    默认隐藏注释并保留字符串；keep_strings=False 时注释和字符串字面量都遮成空格
+    （返回遮掉字符串后的 code 切片）。定位/配平花括号始终用遮掉字符串的掩码，
+    字符串里的 `}` 不会截断函数体。约束检查应传 keep_strings=False，避免被注释或
+    字符串里的代码诱饵骗过。
+    """
     code = _swift_mask(source, keep_strings=False)
-    masked = _swift_mask(source)
+    masked = _swift_mask(source, keep_strings=keep_strings)
     match = re.search(header_pattern, code[start:])
     assert match is not None, f"找不到声明：{header_pattern}"
     end = start + match.end()
@@ -100,10 +110,17 @@ def _extract_brace_block(source: str, header_pattern: str, *, start: int = 0) ->
     return masked[opening:block_end]
 
 
-def _extract_func_bodies(source: str, name: str) -> list[str]:
-    """提取同名 Swift 函数体列表，隐藏注释并保留字符串。"""
+def _extract_func_bodies(
+    source: str, name: str, *, keep_strings: bool = True
+) -> list[str]:
+    """提取同名 Swift 函数体列表。
+
+    默认隐藏注释并保留字符串；keep_strings=False 时注释和字符串字面量都遮成空格
+    （返回遮掉字符串后的 code 切片）。定位/配平花括号始终用遮掉字符串的掩码，
+    字符串里的 `}` 不会截断函数体。约束检查应传 keep_strings=False。
+    """
     code = _swift_mask(source, keep_strings=False)
-    masked = _swift_mask(source)
+    masked = _swift_mask(source, keep_strings=keep_strings)
     bodies = []
     for match in re.finditer(rf"\b(?:static\s+)?func\s+{re.escape(name)}\s*\(", code):
         param_end = _balanced_end(code, match.end() - 1, "(", ")")
@@ -704,7 +721,7 @@ def test_hc_b05_cold_start_reads_persisted_status_timestamp():
         "HC-B05 违反：SharedStore.swift 缺少带时间戳的 ExtStatusEntry 返回结构。"
     )
     write_ext_body = _extract_brace_block(
-        store_text, r"public\s+func\s+writeExtStatus\b[^{]*\{"
+        store_text, r"public\s+func\s+writeExtStatus\b[^{]*\{", keep_strings=False
     )
     payload_match = re.search(
         r"let\s+payload\s*=\s*ExtStatusPayload\s*\(\s*status:\s*string\s*,\s*updatedAt:\s*updatedAt\.timeIntervalSince1970\s*\)",
@@ -716,7 +733,7 @@ def test_hc_b05_cold_start_reads_persisted_status_timestamp():
         "再把编码后的结构写入 ext_status。"
     )
     decode_ext_body = _extract_brace_block(
-        store_text, r"func\s+decodeExtStatusEntry\b[^{]*\{"
+        store_text, r"func\s+decodeExtStatusEntry\b[^{]*\{", keep_strings=False
     )
     assert "updatedAt" in decode_ext_body and "isFinite" in decode_ext_body, (
         "HC-B05 违反：SharedStore.decodeExtStatusEntry 没有解码持久化时间戳或缺少有限值校验。"
@@ -724,14 +741,14 @@ def test_hc_b05_cold_start_reads_persisted_status_timestamp():
 
     engine_text = (IOS / "Engine" / "SubtitleEngine.swift").read_text(encoding="utf-8")
     write_status_body = _extract_brace_block(
-        engine_text, r"private\s+func\s+writeStatus\s*\([^)]*\)\s*\{"
+        engine_text, r"private\s+func\s+writeStatus\s*\([^)]*\)\s*\{", keep_strings=False
     )
     assert re.search(r"SharedStore\.writeExtStatus\([^)]*,\s*at:\s*Date\(\)\s*\)", write_status_body), (
         "HC-B05 违反：SubtitleEngine.writeStatus 写状态时没有同时传写入时间（at: Date()）。"
     )
 
     feed_text = (IOS / "RSiOS" / "LiveFeed.swift").read_text(encoding="utf-8")
-    feed_code = _swift_mask(feed_text)
+    feed_code = _swift_mask(feed_text, keep_strings=False)
     init_match = re.search(r"\binit\s*\((?P<params>.*?)\)\s*\{", feed_code, re.DOTALL)
     assert init_match is not None, "HC-B05 违反：找不到 LiveFeed.init 参数列表。"
     init_params = init_match.group("params")
@@ -745,7 +762,7 @@ def test_hc_b05_cold_start_reads_persisted_status_timestamp():
         "HC-B05 违反：LiveFeed.init 默认 readStatus 不得回退到不带时间戳的 readExtStatus()。"
     )
     refresh_body = _extract_brace_block(
-        feed_text, r"\bfunc\s+refresh\s*\(\s*\)\s*\{"
+        feed_text, r"\bfunc\s+refresh\s*\(\s*\)\s*\{", keep_strings=False
     )
     assert re.search(r"lastStatusUpdate\s*=", refresh_body) and "entry.updatedAt" in refresh_body, (
         "HC-B05 违反：LiveFeed.refresh() 没有从持久化时间戳更新 lastStatusUpdate（不能只靠进程内 Darwin 通知）。"
@@ -756,7 +773,7 @@ def test_hc_b05_cold_start_reads_persisted_status_timestamp():
 
     arbiter_text = (IOS / "Shared" / "CaptureArbiter.swift").read_text(encoding="utf-8")
     fresh_body = _extract_brace_block(
-        arbiter_text, r"private\s+static\s+func\s+isFreshBroadcast\b[^{]*\{"
+        arbiter_text, r"private\s+static\s+func\s+isFreshBroadcast\b[^{]*\{", keep_strings=False
     )
     assert ">= 0" in fresh_body and "<= broadcastFreshness" in fresh_body, (
         "HC-B05 违反：CaptureArbiter.isFreshBroadcast 缺少未来时间戳（>= 0）或窗口上限（<= broadcastFreshness）校验。"
@@ -1518,7 +1535,9 @@ def test_hc_b08_pairing_links_validate_language_codes():
     合法 de/zh 仍须通过。此断言会在改回旧实现时变红。
     """
     pairing = (IOS / "Shared" / "PairingLink.swift").read_text(encoding="utf-8")
-    body = _extract_brace_block(pairing, re.escape("static func parse(_ string: String) -> NodeConfig?"))
+    body = _extract_brace_block(
+        pairing, re.escape("static func parse(_ string: String) -> NodeConfig?"), keep_strings=False
+    )
     return_config = re.search(r"\breturn\s+NodeConfig\s*\(", body)
     guard_with_both_checks = re.search(
         r"\bguard\b(?:(?!\bguard\b).)*?"
@@ -1548,8 +1567,10 @@ def test_hc_b09_cloud_segments_reject_invalid_times():
     时这些检查会缺失且自测会变红。
     """
     cloud = (IOS / "Shared" / "CloudClient.swift").read_text(encoding="utf-8")
-    body = _extract_brace_block(cloud, r"\bstatic\s+func\s+parse\s*\(")
-    validation = _extract_brace_block(cloud, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(")
+    body = _extract_brace_block(cloud, r"\bstatic\s+func\s+parse\s*\(", keep_strings=False)
+    validation = _extract_brace_block(
+        cloud, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(", keep_strings=False
+    )
     assert re.search(r"guard\s+Self\.areValidSegmentTimes\s*\(", body), (
         "HC-B09 违反：CloudClient.parse 必须在映射 a0 前调用 areValidSegmentTimes。"
     )
@@ -1578,9 +1599,11 @@ def test_hc_b09_cloud_segments_reject_invalid_times():
     )
 
     def assert_hc_b09_shape(source: str) -> None:
-        parse_body = _extract_brace_block(source, r"\bstatic\s+func\s+parse\s*\(")
+        parse_body = _extract_brace_block(
+            source, r"\bstatic\s+func\s+parse\s*\(", keep_strings=False
+        )
         helper_body = _extract_brace_block(
-            source, r"\bstatic\s+func\s+areValidSegmentTimes\s*\("
+            source, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(", keep_strings=False
         )
         assert re.search(r"guard\s+Self\.areValidSegmentTimes\s*\(", parse_body)
         assert "segment.start >= previousStart" in helper_body
@@ -1589,7 +1612,6 @@ def test_hc_b09_cloud_segments_reject_invalid_times():
     mutated_end_monotonic = cloud.replace(
         "segment.start >= previousStart", "segment.start >= previousStart,\n                  segment.end >= previousEnd", 1
     )
-    import pytest
     with pytest.raises(AssertionError):
         assert_hc_b09_shape(mutated_end_monotonic)
 
@@ -1623,7 +1645,7 @@ def test_hc_b06_node_session_start_and_final_interval_guards():
     """
     node_path = IOS / "Shared" / "NodeProtocol.swift"
     node = node_path.read_text(encoding="utf-8")
-    start = _extract_func_bodies(node, "start")[0]
+    start = _extract_func_bodies(node, "start", keep_strings=False)[0]
     first_connection = min(
         (index for index in (start.find("URLSession("), start.find("webSocketTask(")) if index >= 0),
         default=-1,
@@ -1662,7 +1684,7 @@ def test_hc_b06_node_session_start_and_final_interval_guards():
     assert final_guard, "HC-B06 违反：final 分支缺少真实 guard。"
     conditions = final_guard.group(1)
     assert "isValidFinalTime(" in conditions, "HC-B06 违反：final guard 必须调用 isValidFinalTime。"
-    validation = _extract_func_bodies(node, "isValidFinalTime")[0]
+    validation = _extract_func_bodies(node, "isValidFinalTime", keep_strings=False)[0]
     for condition in ("a0.isFinite", "a1.isFinite", "a0 >= 0", "a1 >= a0"):
         assert condition in validation, f"HC-B06 违反：isValidFinalTime 缺少真实条件 {condition}。"
 
@@ -1670,9 +1692,6 @@ def test_hc_b06_node_session_start_and_final_interval_guards():
     assert _count_check_calls(selftest, "HC-B06") >= 6, (
         "HC-B06 违反：NodeSelftest 的 HC-B06 marker 必须落在实际 check(...) 调用中，不能只写注释。"
     )
-
-
-import pytest
 
 
 def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
@@ -1684,10 +1703,12 @@ def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
     """
     source = (IOS / "Shared" / "QuotaLedger.swift").read_text(encoding="utf-8")
 
-    persist = _extract_brace_block(source, r"private func persistLocked\(\) throws")
+    persist = _extract_brace_block(
+        source, r"private func persistLocked\(\) throws", keep_strings=False
+    )
     catch = re.search(r"catch\s*\{", persist)
     assert catch, "HC-B07 违反：persistLocked 没有 catch 分支记录持久化失败。"
-    catch_body = _extract_brace_block(persist, r"catch\s*")
+    catch_body = _extract_brace_block(persist, r"catch\s*", keep_strings=False)
     throw = re.search(r"\bthrow\s+error\b", catch_body)
     assert throw, "HC-B07 违反：persistLocked catch 没有重新抛出原始持久化错误。"
     for pattern, message in [
@@ -1700,7 +1721,9 @@ def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
             f"HC-B07 违反：persistLocked catch {message}，且必须在 throw error 之前。"
         )
 
-    usage = _extract_brace_block(source, r"private func usageLocked\(now: Date\)")
+    usage = _extract_brace_block(
+        source, r"private func usageLocked\(now: Date\)", keep_strings=False
+    )
     usage_match = re.search(
         r"usagePercent\s*:\s*persistenceFailed\s*\?\s*max\(\s*100\s*,\s*usagePercent\s*\)\s*:\s*usagePercent",
         usage,
@@ -1710,7 +1733,9 @@ def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
         "来源 bug 是落盘失败后内存额度仍被判定为可放行。"
     )
 
-    getter = _extract_brace_block(source, r"var lastPersistError: Error\?\s*")
+    getter = _extract_brace_block(
+        source, r"var lastPersistError: Error\?\s*", keep_strings=False
+    )
     lock = re.search(r"\block\.lock\s*\(\s*\)", getter)
     read = re.search(r"\breturn\s+_lastPersistError\b", getter)
     unlock = re.search(r"\block\.unlock\s*\(\s*\)", getter)
@@ -1735,8 +1760,12 @@ def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
             "来源 bug 是先算 usage 再落盘。"
         )
 
-    route = _extract_brace_block(source, r"func routeEvent\(at now: Date = Date\(\)\) -> RouteEvent")
-    take = _extract_brace_block(source, r"func takeConfirmedReset\(at now: Date = Date\(\)\) -> Double\?")
+    route = _extract_brace_block(
+        source, r"func routeEvent\(at now: Date = Date\(\)\) -> RouteEvent", keep_strings=False
+    )
+    take = _extract_brace_block(
+        source, r"func takeConfirmedReset\(at now: Date = Date\(\)\) -> Double\?", keep_strings=False
+    )
     assert_return_clamps_after_persist(route, "routeEvent", expected=2)
     assert_return_clamps_after_persist(take, "takeConfirmedReset", expected=1)
 
@@ -1810,8 +1839,6 @@ def test_hc_b27_hc_u11_requires_both_stable_keys(tmp_path, monkeypatch):
             test_hc_u11_captions_scroll_with_stable_identity()
 
 
-# ===== 新增 8 个测试（来自 fix/ios-runtime-recovery 分支） =====
-
 def test_hc_b12_language_code_anchor_and_real_nonfinite_coverage():
     """硬约束 HC-B12：语言码必须全串匹配，非有限时间必须覆盖真实校验分支。"""
     node = (IOS / "Shared" / "NodeProtocol.swift").read_text(encoding="utf-8")
@@ -1845,11 +1872,13 @@ def test_hc_b12_language_code_anchor_and_real_nonfinite_coverage():
         )
 
     cloud = (IOS / "Shared" / "CloudClient.swift").read_text(encoding="utf-8")
-    helper = _extract_brace_block(cloud, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(")
+    helper = _extract_brace_block(
+        cloud, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(", keep_strings=False
+    )
     assert "segment.start.isFinite" in helper and "segment.end.isFinite" in helper, (
         "HC-B12 违反：纯校验函数必须包含 start/end 的 isFinite 分支。"
     )
-    node_helper = _extract_func_bodies(node, "isValidFinalTime")[0]
+    node_helper = _extract_func_bodies(node, "isValidFinalTime", keep_strings=False)[0]
     assert "a0.isFinite" in node_helper and "a1.isFinite" in node_helper, (
         "HC-B12 违反：NodeEvent 纯校验函数必须包含 a0/a1 的 isFinite 分支。"
     )
@@ -2362,3 +2391,35 @@ def test_hc_b25_live_activity_restarts_after_dismissal():
     assert ".tmp/liveactivityselftest" in run_selftest_code, (
         "HC-B25 违反：run-selftest.sh 未执行 liveactivityselftest。"
     )
+
+
+def test_hc_b28_extractors_can_hide_string_literals():
+    """硬约束 HC-B28：约束检查提取 Swift 函数体时必须能同时遮掉字符串字面量。
+
+    来源 bug：统一后的 _extract_brace_block / _extract_func_bodies 默认保留字符串字面量，
+    约束检查里把 `a0.isFinite` 换成 `!"a0.isFinite".isEmpty` 时旧测试仍会变红，新测试
+    却因为字符串里的诱饵也能命中而保持绿色；注释里的代码同样不能算数。
+    必须怎么做：约束检查调用这两个 helper 时传 keep_strings=False，返回体里的注释和
+    字符串都遮成空格、只有真实代码可见；字符串内含 `}` 时花括号定位仍走遮掉字符串的
+    掩码，函数体不得被截断。
+    """
+    snippet = """
+func target() {
+    realFiniteCheck()
+    // fakeCommentCheck()
+    /* blockCommentCheck() */
+    let decoy = "fakeStringCheck() } stillString"
+    afterStringBrace()
+}
+"""
+    block = _extract_brace_block(snippet, r"\bfunc\s+target\s*\(", keep_strings=False)
+    bodies = _extract_func_bodies(snippet, "target", keep_strings=False)
+    assert len(bodies) == 1, "HC-B28 违反：按函数名提取应只得到一个 target 函数体。"
+    for body in (block, bodies[0]):
+        assert "realFiniteCheck()" in body and "afterStringBrace()" in body, (
+            "HC-B28 违反：keep_strings=False 时真实代码必须可见，字符串里的 `}` 不得截断函数体。"
+        )
+        for decoy in ("fakeCommentCheck", "blockCommentCheck", "fakeStringCheck"):
+            assert decoy not in body, (
+                f"HC-B28 违反：keep_strings=False 时注释/字符串里的 {decoy} 必须被遮成空格。"
+            )
