@@ -233,12 +233,22 @@ def test_hc_u05_audio_tap_closures_are_not_main_actor_isolated():
     offenders = []
     for path in sorted((IOS / "RSiOS").rglob("*.swift")):
         text = path.read_text(encoding="utf-8")
-        for m in re.finditer(r"\.installTap\(", text):
-            before = text[:m.start()]
-            func = before.rfind("func ")
-            header = before[max(0, func - 80):func + 5]
-            if "nonisolated static" not in header:
-                offenders.append(_locate(path, text, m.start()))
+        code = _swift_mask(text, keep_strings=False)
+        functions = []
+        for match in re.finditer(r"\bfunc\s+\w+\s*\(", code):
+            parameter_end = _balanced_end(code, match.end() - 1, "(", ")")
+            opening = code.find("{", parameter_end)
+            assert opening >= 0, f"未找到 Swift 函数体：{match.group(0)}"
+            block_end = opening + len(_brace_block_at(code, opening)) + 2
+            header_start = max(code.rfind("}", 0, match.start()), code.rfind("{", 0, match.start())) + 1
+            header = code[header_start:match.end()]
+            functions.append((opening, block_end, header))
+        for tap in re.finditer(r"\.installTap\(", code):
+            containing = [item for item in functions if item[0] < tap.start() < item[1]]
+            if not containing or not re.search(
+                r"\bnonisolated\s+static\b", min(containing, key=lambda item: item[1] - item[0])[2]
+            ):
+                offenders.append(_locate(path, text, tap.start()))
     assert not offenders, (
         "HC-U05 违反：installTap 不在 nonisolated static func 里：" + ", ".join(offenders)
         + "。主线程隔离的闭包在音频线程上会被 Swift 6 运行期检查直接崩溃。"
@@ -342,18 +352,27 @@ def test_hc_u11_captions_scroll_with_stable_identity():
     （2026-11-21 用户真机反馈「字幕不会自动向上滚动」）；引擎只给最近 3 句，不累积就没有可滚的内容。
     必须怎么改：ForEach 用 `\\.key`；字幕页用 LiveCaptionsView 显示 AppModel.captionLines。
     """
-    offenders = []
     for path in sorted((IOS / "RSiOS").rglob("*.swift")):
         text = path.read_text(encoding="utf-8")
-        for m in re.finditer(r"id:\s*\\\.offset", text):
-            offenders.append(_locate(path, text, m.start()))
-    assert not offenders, (
-        "HC-U11 违反：按位置做 ForEach 的 id：" + ", ".join(offenders) + "。句子用 \\.key（会话+id）。"
-    )
+        offset = re.search(r"id:\s*\\\.offset", _swift_mask(text, keep_strings=False))
+        assert offset is None, (
+            f"HC-U11 违反：{_locate(path, text, offset.start())} 按位置做 ForEach 的 id；"
+            "句子用 \\.key（会话+id）。"
+        )
     feed = (IOS / "RSiOS" / "LiveFeed.swift").read_text(encoding="utf-8")
     assert not re.search(r"struct RecentLine:[^{]*Identifiable", feed), (
         "HC-U11 违反：RecentLine 又遵守了 Identifiable。它的 id 只在单个会话内唯一，"
         "列表按它做 id 会让不同会话的同号句子互相顶替；ForEach 显式写 id: \\.key。"
+    )
+    live_captions = (IOS / "RSiOS" / "LiveCaptionsView.swift").read_text(encoding="utf-8")
+    live_body = _extract_brace_block(live_captions, r"\bvar\s+body\s*:\s*some\s+View\s*\{")
+    assert re.search(r"ForEach\(lines,\s*id:\s*\\\.key\)", live_body), (
+        "HC-U11 违反：LiveCaptionsView 必须按会话+句号使用 id: \\.key，不能按位置或默认身份。"
+    )
+    card = (IOS / "RSiOS" / "SubtitleCardView.swift").read_text(encoding="utf-8")
+    pairs = _extract_brace_block(card, r"\bprivate\s+var\s+pairs\s*:\s*some\s+View\s*\{")
+    assert re.search(r"id:\s*\\\.element\.key", pairs), (
+        "HC-U11 违反：SubtitleCardView 必须按会话+句号使用 id: \\.element.key。"
     )
     live = (IOS / "RSiOS" / "Pages" / "LivePage.swift").read_text(encoding="utf-8")
     assert "LiveCaptionsView(" in live and "model.captionLines" in live, (
@@ -1761,3 +1780,51 @@ def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
     assert _count_check_calls(selftest, "HC-B07") == 5, (
         "HC-B07 违反：QuotaLedgerSelftest 必须有 5 个含 HC-B07 的 check(...) 调用，注释里的 marker 不计数。"
     )
+
+
+def test_hc_b26_hc_u05_rejects_function_scope_mutations(tmp_path, monkeypatch):
+    """来源 bug：HC-U05 的 80 字符启发式会被注释诱饵或长签名绕过；必须按函数体判定。"""
+    source = (IOS / "RSiOS" / "MicCapture.swift").read_text(encoding="utf-8")
+    mutations = [
+        ("nonisolated static", source.replace("private nonisolated static func installIngestTap", "private static func installIngestTap", 1)),
+        ("comment decoy", source.replace(
+            "private nonisolated static func installIngestTap", "private static func installIngestTap", 1
+        ).replace(
+            "inputNode.installTap(", "/* nonisolated static func decoy() */ inputNode.installTap(", 1
+        )),
+    ]
+    module_globals = test_hc_u05_audio_tap_closures_are_not_main_actor_isolated.__globals__
+    for label, mutated in mutations:
+        root = tmp_path / label.replace(" ", "_")
+        mic = root / "ios" / "RSiOS" / "MicCapture.swift"
+        mic.parent.mkdir(parents=True)
+        mic.write_text(mutated, encoding="utf-8")
+        monkeypatch.setitem(module_globals, "ROOT", root)
+        monkeypatch.setitem(module_globals, "IOS", root / "ios")
+        with pytest.raises(AssertionError, match="HC-U05"):
+            test_hc_u05_audio_tap_closures_are_not_main_actor_isolated()
+
+
+def test_hc_b27_hc_u11_requires_both_stable_keys(tmp_path, monkeypatch):
+    """来源 bug：HC-U11 只禁 offset，必须同时要求 LiveCaptionsView 的 key 与卡片的 element.key。"""
+    files = {
+        "LiveCaptionsView.swift": (IOS / "RSiOS" / "LiveCaptionsView.swift").read_text(encoding="utf-8"),
+        "SubtitleCardView.swift": (IOS / "RSiOS" / "SubtitleCardView.swift").read_text(encoding="utf-8"),
+        "LiveFeed.swift": (IOS / "RSiOS" / "LiveFeed.swift").read_text(encoding="utf-8"),
+        "LivePage.swift": (IOS / "RSiOS" / "Pages" / "LivePage.swift").read_text(encoding="utf-8"),
+    }
+    mutations = [
+        ("live id", "LiveCaptionsView.swift", r"id: \.key", r"id: \.id"),
+        ("card id", "SubtitleCardView.swift", r"id: \.element.key", r"id: \.element.id"),
+    ]
+    module_globals = test_hc_u11_captions_scroll_with_stable_identity.__globals__
+    for label, filename, old, new in mutations:
+        root = tmp_path / label.replace(" ", "_")
+        for name, text in files.items():
+            destination = root / "ios" / "RSiOS" / (Path("Pages") / name if name == "LivePage.swift" else name)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(text.replace(old, new, 1) if name == filename else text, encoding="utf-8")
+        monkeypatch.setitem(module_globals, "ROOT", root)
+        monkeypatch.setitem(module_globals, "IOS", root / "ios")
+        with pytest.raises(AssertionError, match="HC-U11"):
+            test_hc_u11_captions_scroll_with_stable_identity()
