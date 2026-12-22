@@ -155,6 +155,18 @@ func runCloudClientSelftest(_ check: @escaping (Bool, String) -> Void) {
     }
 
     do {
+        check(!CloudClient.areValidSegmentTimes([
+            (start: 0, end: Double.infinity)
+        ]), "HC-B12：直接构造的非有限 end 必须被 isFinite 校验拒绝")
+        check(!CloudClient.areValidSegmentTimes([
+            (start: -Double.infinity, end: 1)
+        ]), "HC-B12：直接构造的非有限 start 必须被 isFinite 校验拒绝")
+        check(CloudClient.areValidSegmentTimes([
+            (start: 0, end: 1), (start: 1, end: 2)
+        ]), "HC-B12：有限且有序的 segment 时间应通过")
+    }
+
+    do {
         let body = #"{"text":"overlap","segments":[{"start":0,"end":5,"text":"outer"},{"start":2,"end":3,"text":"inner"},{"start":3,"end":3,"text":"zero"}]}"#
         do {
             let result = try CloudClient.parse(statusCode: 200, headers: [:], body: Data(body.utf8), a0: 10)

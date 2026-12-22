@@ -1932,25 +1932,56 @@ def test_hc_b09_cloud_segments_reject_invalid_times():
     """
     cloud = (IOS / "Shared" / "CloudClient.swift").read_text(encoding="utf-8")
     body = _extract_brace_block_b09(cloud, r"\bstatic\s+func\s+parse\s*\(")
-    for condition in [
+    validation = _extract_brace_block_b09(cloud, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(")
+    assert re.search(r"guard\s+Self\.areValidSegmentTimes\s*\(", body), (
+        "HC-B09 违反：CloudClient.parse 必须在映射 a0 前调用 areValidSegmentTimes。"
+    )
+    for condition in (
         "segment.start.isFinite",
         "segment.end.isFinite",
         "segment.start >= 0",
         "segment.end >= segment.start",
         "segment.start >= previousStart",
-        "CloudClientError.decodeFailed(quota: quota)",
-    ]:
-        assert condition in body, (
-            f"HC-B09 违反：CloudClient.parse 函数体缺少 `{condition}`。来源 bug 是服务端非法 segment 时间"
+    ):
+        assert condition in validation, (
+            f"HC-B09 违反：areValidSegmentTimes 缺少 `{condition}`。来源 bug 是服务端非法 segment 时间"
             " 被原样映射到 a0 后进入下游字幕区间；必须整条响应 decodeFailed。"
         )
-    assert "previousEnd" not in body, "HC-B09 违反：parse 不得用 previousEnd 禁止字幕重叠/嵌套。"
+    assert "CloudClientError.decodeFailed(quota: quota)" in body, (
+        "HC-B09 违反：CloudClient.parse 缺少非法 segment 的 decodeFailed 分支。"
+    )
+    assert "previousEnd" not in validation and "previousEnd" not in body, (
+        "HC-B09 违反：segment 校验不得用 previousEnd 禁止字幕重叠/嵌套。"
+    )
     decoded_at = body.index("JSONDecoder().decode")
-    validation_at = body.index("for segment in decoded.segments")
+    validation_at = body.index("areValidSegmentTimes")
     mapping_at = body.index("a0 +")
     assert decoded_at < validation_at < mapping_at, (
         "HC-B09 违反：segment 校验必须在 JSON 解码后、映射 a0 前执行。"
     )
+
+    def assert_hc_b09_shape(source: str) -> None:
+        parse_body = _extract_brace_block_b09(source, r"\bstatic\s+func\s+parse\s*\(")
+        helper_body = _extract_brace_block_b09(
+            source, r"\bstatic\s+func\s+areValidSegmentTimes\s*\("
+        )
+        assert re.search(r"guard\s+Self\.areValidSegmentTimes\s*\(", parse_body)
+        assert "segment.start >= previousStart" in helper_body
+        assert "previousEnd" not in helper_body
+
+    mutated_end_monotonic = cloud.replace(
+        "segment.start >= previousStart", "segment.start >= previousStart,\n                  segment.end >= previousEnd", 1
+    )
+    with pytest.raises(AssertionError):
+        assert_hc_b09_shape(mutated_end_monotonic)
+
+    mutated_without_call = cloud.replace("Self.areValidSegmentTimes(", "Self.removedValidation(", 1)
+    with pytest.raises(AssertionError):
+        assert_hc_b09_shape(mutated_without_call)
+
+    mutated_start_always_true = cloud.replace("segment.start >= previousStart", "true", 1)
+    with pytest.raises(AssertionError):
+        assert_hc_b09_shape(mutated_start_always_true)
     selftest = (IOS / "Tests" / "CloudClientSelftest.swift").read_text(encoding="utf-8")
     selftest_without_comments = re.sub(r"//[^\n]*|/\*.*?\*/", "", selftest, flags=re.S)
     for marker in ["-0.1", "reversed", "1e309", "later", "earlier", "overlap"]:
@@ -1962,6 +1993,48 @@ def test_hc_b09_cloud_segments_reject_invalid_times():
     assert len(hc_b09_checks) >= 2, (
         "HC-B09 违反：CloudClientSelftest 至少要有两个带 HC-B09 标记的 check( 调用；"
         "注释/字符串中的 marker 不计数。"
+    )
+
+
+def test_hc_b12_language_code_anchor_and_real_nonfinite_coverage():
+    """硬约束 HC-B12：语言码必须全串匹配，非有限时间必须覆盖真实校验分支。"""
+    node = (IOS / "Shared" / "NodeProtocol.swift").read_text(encoding="utf-8")
+    uncommented = _strip_swift_comments(node)
+    pattern = re.search(r'languageCodePattern\s*=\s*"([^"]+)"', uncommented)
+    assert pattern and pattern.group(1).endswith(r"\z") and "$" not in pattern.group(1), (
+        "HC-B12 违反：isValidLanguageCode 必须使用 \\z（或等价的全串匹配），不能以 $ 结尾。"
+    )
+
+    def assert_strict_anchor(source: str) -> None:
+        clean = _strip_swift_comments(source)
+        match = re.search(r'languageCodePattern\s*=\s*"([^"]+)"', clean)
+        assert match and match.group(1).endswith(r"\z") and "$" not in match.group(1)
+
+    mutated = node.replace(r")?\\z", r")?$", 1)
+    with pytest.raises(AssertionError):
+        assert_strict_anchor(mutated)
+
+    mutated_with_dollar_z = node.replace(r")?\\z", r")?$\\z", 1)
+    with pytest.raises(AssertionError):
+        assert_strict_anchor(mutated_with_dollar_z)
+
+    for source_name, marker in [
+        ("NodeSelftest.swift", "HC-B12：直接构造的非有限"),
+        ("CloudClientSelftest.swift", "HC-B12：直接构造的非有限"),
+    ]:
+        source = (IOS / "Tests" / source_name).read_text(encoding="utf-8")
+        assert marker in _strip_swift_comments(source), (
+            f"HC-B12 违反：{source_name} 缺少真实非有限值覆盖。"
+        )
+
+    cloud = (IOS / "Shared" / "CloudClient.swift").read_text(encoding="utf-8")
+    helper = _extract_brace_block_b09(cloud, r"\bstatic\s+func\s+areValidSegmentTimes\s*\(")
+    assert "segment.start.isFinite" in helper and "segment.end.isFinite" in helper, (
+        "HC-B12 违反：纯校验函数必须包含 start/end 的 isFinite 分支。"
+    )
+    node_helper = _extract_function_body(node, "isValidFinalTime")
+    assert "a0.isFinite" in node_helper and "a1.isFinite" in node_helper, (
+        "HC-B12 违反：NodeEvent 纯校验函数必须包含 a0/a1 的 isFinite 分支。"
     )
 
 
@@ -2153,8 +2226,10 @@ def test_hc_b06_node_session_start_and_final_interval_guards():
     final_guard = re.search(r"guard\s+(.*?)\s+else\s*\{", final_case, re.S)
     assert final_guard, "HC-B06 违反：final 分支缺少真实 guard。"
     conditions = final_guard.group(1)
+    assert "isValidFinalTime(" in conditions, "HC-B06 违反：final guard 必须调用 isValidFinalTime。"
+    validation = _extract_function_body(node, "isValidFinalTime")
     for condition in ("a0.isFinite", "a1.isFinite", "a0 >= 0", "a1 >= a0"):
-        assert condition in conditions, f"HC-B06 违反：final guard 缺少真实条件 {condition}。"
+        assert condition in validation, f"HC-B06 违反：isValidFinalTime 缺少真实条件 {condition}。"
 
     selftest = (IOS / "Tests" / "NodeSelftest.swift").read_text(encoding="utf-8")
     assert _count_marked_checks(selftest, "HC-B06") >= 6, (
@@ -2445,4 +2520,257 @@ def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
     selftest = (IOS / "Tests" / "QuotaLedgerSelftest.swift").read_text(encoding="utf-8")
     assert _count_marked_check_calls(selftest, "HC-B07") == 5, (
         "HC-B07 违反：QuotaLedgerSelftest 必须有 5 个含 HC-B07 的 check(...) 调用，注释里的 marker 不计数。"
+    )
+
+
+def test_hc_b16_node_events_reject_invalid_ids_and_blank_text():
+    """硬约束 HC-B16：节点事件解析必须拒绝非法句子 ID 和空白文本。
+
+    来源 bug：NodeProtocol.swift 只检查 id/text 的基础类型，0/负 id 与空白字幕会进入显示链路。
+    必须怎么改：统一要求 id >= 1；final/translation 的 text trim 后必须非空，并在解析层拒绝。
+    """
+    raw = (IOS / "Shared" / "NodeProtocol.swift").read_text(encoding="utf-8")
+
+    def assert_shape(source: str) -> None:
+        clean = _blank_swift_comments(source)
+        parse = _extract_brace_block(clean, r"static func parse\(_ text: String\) -> NodeEvent\?")
+        int_value = _extract_brace_block(clean, r"private static func intValue\(_ value: Any\?\)")
+        assert re.search(r"double\s*>=\s*1", int_value), (
+            "HC-B16 违反：intValue 必须在数值转换前拒绝 id < 1。"
+        )
+        assert re.search(r"let int\s*=\s*Int\(exactly:\s*double\)", int_value), (
+            "HC-B16 违反：intValue 的整数转换结构不真实或被移除。"
+        )
+        final_case = parse[parse.index('case "final":'):parse.index('case "translation":')]
+        translation_case = parse[parse.index('case "translation":'):parse.index('case "status":')]
+        for label, case_body in [("final", final_case), ("translation", translation_case)]:
+            assert "trimmingCharacters(in: .whitespacesAndNewlines)" in case_body, (
+                f"HC-B16 违反：{label} 文本必须先 trim 再判断非空。"
+            )
+            assert re.search(r"!text\.isEmpty", case_body), (
+                f"HC-B16 违反：{label} 文本必须拒绝 trim 后的空字符串。"
+            )
+
+    assert_shape(raw)
+    mutated_comment = raw.replace(
+        "trimmingCharacters(in: .whitespacesAndNewlines)",
+        "/* trimmingCharacters(in: .whitespacesAndNewlines) */",
+        1,
+    )
+    with pytest.raises(AssertionError, match="HC-B16 违反"):
+        assert_shape(mutated_comment)
+    mutated_always_true = raw.replace("!text.isEmpty", "true", 1)
+    with pytest.raises(AssertionError, match="HC-B16 违反"):
+        assert_shape(mutated_always_true)
+
+    selftest = (IOS / "Tests" / "NodeSelftest.swift").read_text(encoding="utf-8")
+    assert _count_marked_check_calls(selftest, "HC-B16") == 4, (
+        "HC-B16 违反：NodeSelftest 必须有 4 个实际带 HC-B16 的 check(...) 拒绝用例。"
+    )
+
+
+def test_hc_b17_pairing_links_reject_nonstandard_path_and_fragment():
+    """硬约束 HC-B17：配对链接预填和解析必须限制 path，并拒绝 fragment。
+
+    来源 bug：PairingLink.swift 只校验 scheme/host，非标准深链接可进入配对确认和 Keychain 写入链路。
+    必须怎么改：prefillText 与 parse 都要求 path 为空或 `/`，且 fragment 必须为 nil。
+    """
+    raw = (IOS / "Shared" / "PairingLink.swift").read_text(encoding="utf-8")
+
+    def assert_shape(source: str) -> None:
+        clean = _blank_swift_comments(source)
+        prefill = _extract_brace_block(clean, r"static func prefillText\(for url: URL\)")
+        parse = _extract_brace_block(clean, r"static func parse\(_ string: String\) -> NodeConfig\?")
+        prefill_return = prefill.index("return url.absoluteString")
+        assert "(url.path.isEmpty || url.path == \"/\")" in prefill[:prefill_return], (
+            "HC-B17 违反：prefillText 缺少空 path 或 `/` 的边界校验。"
+        )
+        assert "url.fragment == nil" in prefill[:prefill_return], (
+            "HC-B17 违反：prefillText 缺少 fragment 拒绝。"
+        )
+        query_items = parse.index("let queryItems")
+        assert "(components.path.isEmpty || components.path == \"/\")" in parse[:query_items], (
+            "HC-B17 违反：parse 缺少空 path 或 `/` 的边界校验。"
+        )
+        assert "components.fragment == nil" in parse[:query_items], (
+            "HC-B17 违反：parse 缺少 fragment 拒绝。"
+        )
+
+    assert_shape(raw)
+    mutated_comment = raw.replace(
+        '(url.path.isEmpty || url.path == "/")',
+        '/* (url.path.isEmpty || url.path == "/") */',
+        1,
+    )
+    with pytest.raises(AssertionError, match="HC-B17"):
+        assert_shape(mutated_comment)
+    mutated_always_true = raw.replace(
+        '(components.path.isEmpty || components.path == "/")',
+        "true",
+        1,
+    )
+    with pytest.raises(AssertionError, match="HC-B17"):
+        assert_shape(mutated_always_true)
+
+    selftest = (IOS / "Tests" / "PairingSelftest.swift").read_text(encoding="utf-8")
+    assert _count_marked_check_calls(selftest, "HC-B17") == 4, (
+        "HC-B17 违反：PairingSelftest 必须分别覆盖 prefill/parse 的 path 与 fragment 拒绝。"
+    )
+
+
+def test_hc_b21_integer_boundaries_use_exact_conversion_without_trap():
+    """硬约束 HC-B21：节点帧和额度头的 Double→Int 转换必须 exact，不能在边界 trap。
+
+    来源 bug：Double(Int.max) 是 2^63，旧实现的范围 guard 放行后执行 Int(double) 会崩溃。
+    必须怎么改：NodeProtocol.intValue 与 QuotaLedger.remainingRequests 的 NSNumber 分支都使用
+    Int(exactly: double)，并保留字符串分支的 Int(String) 解析。
+    """
+    node_raw = (IOS / "Shared" / "NodeProtocol.swift").read_text(encoding="utf-8")
+    quota_raw = (IOS / "Shared" / "QuotaLedger.swift").read_text(encoding="utf-8")
+
+    def assert_shape(node_source: str, quota_source: str) -> None:
+        node_clean = _blank_swift_comments(node_source)
+        quota_clean = _blank_swift_comments(quota_source)
+        node_body = _extract_brace_block(node_clean, r"private static func intValue\(_ value: Any\?\)")
+        quota_body = _extract_brace_block(
+            quota_clean, r"static func remainingRequests\(from headers: \[AnyHashable: Any\]\)"
+        )
+        for label, body in [("NodeProtocol.intValue", node_body), ("QuotaLedger.remainingRequests", quota_body)]:
+            assert "let int = Int(exactly: double)" in body, (
+                f"HC-B21 违反：{label} 必须使用 Int(exactly: double) 防止 2^63 边界 trap。"
+            )
+            assert "return int" in body, f"HC-B21 违反：{label} 未返回 exact 转换结果。"
+            assert "return Int(double)" not in body, f"HC-B21 违反：{label} 仍存在不安全的 Int(double)。"
+
+    assert_shape(node_raw, quota_raw)
+    mutated_comment = node_raw.replace(
+        "let int = Int(exactly: double)",
+        "/* let int = Int(exactly: double) */",
+        1,
+    )
+    with pytest.raises(AssertionError, match="HC-B21"):
+        assert_shape(mutated_comment, quota_raw)
+    mutated_direct_cast = quota_raw.replace("let int = Int(exactly: double)", "let int = Int(double)", 1)
+    with pytest.raises(AssertionError, match="HC-B21"):
+        assert_shape(node_raw, mutated_direct_cast)
+
+    node_selftest = (IOS / "Tests" / "NodeSelftest.swift").read_text(encoding="utf-8")
+    quota_selftest = (IOS / "Tests" / "QuotaLedgerSelftest.swift").read_text(encoding="utf-8")
+    assert _count_marked_check_calls(node_selftest, "HC-B21") == 4, (
+        "HC-B21 违反：NodeSelftest 必须有 Int.max、Int.max-1、2^63、2^63+1 四个边界用例。"
+    )
+    assert _count_marked_check_calls(quota_selftest, "HC-B21") == 4, (
+        "HC-B21 违反：QuotaLedgerSelftest 必须有 NSNumber 的四个边界用例。"
+    )
+
+
+def test_hc_b14_shared_store_migration_failure_retries_in_process():
+    """硬约束 HC-B14：SharedStore 迁移写或删失败后，本进程后续读取必须可重试，不得永久丢失旧设置或残留旧项。
+
+    来源 bug：SharedStore.read(key:) 在 legacyRead / writeUnlocked / legacyDelete 成功前就执行
+    legacyKeysChecked.insert(key)，导致 App Group 暂时不可写时同进程后续读取在 guard 直接返回 nil，
+    engine_mode / cloud_enabled 静默退回默认值；且 legacyDelete 失败但文件已落地时不再重试删除旧项。
+    必须怎么做：只在 lock.withLock 内、迁移写入与删旧成功后（或 deleteOnly 删成功 / .none 确认无旧项）
+    才调用 legacyKeysChecked.insert(key)；legacyDelete 失败时记入 legacyDeletePending 并在 fileExists
+    分支重试删除；SharedStoreSelftest 需覆盖 HC-B14 写失败重试与删失败重试断言。
+    """
+    store_text = (IOS / "Shared" / "SharedStore.swift").read_text(encoding="utf-8")
+    store_code = _blank_swift_comments(store_text)
+
+    read_body = _extract_brace_block(
+        store_code, r"public\s+func\s+read\s*\(\s*key\s*:\s*String\s*\)\s*->\s*String\?\s*\{"
+    )
+    lock_body = _extract_brace_block(read_body, r"lock\.withLock\s*\{")
+    lock_start = read_body.index(lock_body)
+    outside_lock = read_body[:lock_start] + read_body[lock_start + len(lock_body):]
+    assert "legacyKeysChecked" not in outside_lock and "legacyDeletePending" not in outside_lock, (
+        "HC-B14 违反：legacyKeysChecked / legacyDeletePending 的读写必须在 lock.withLock 临界区内完成。"
+    )
+
+    guard_match = re.search(r"guard\s+!\s*legacyKeysChecked\.contains\s*\(\s*key\s*\)\s+else\s*\{", lock_body)
+    switch_match = re.search(r"switch\s+Self\.shouldMigrateFromKeychain\b", lock_body)
+    assert guard_match and switch_match and guard_match.end() < switch_match.start(), (
+        "HC-B14 违反：read(key:) 必须在锁内先检查 !legacyKeysChecked.contains(key) 再进入 shouldMigrateFromKeychain。"
+    )
+    pre_switch = lock_body[guard_match.end():switch_match.start()]
+    assert not re.search(r"legacyKeysChecked\.insert\s*\(", pre_switch), (
+        "HC-B14 违反：不得在 shouldMigrateFromKeychain / writeUnlocked 成功前就执行 legacyKeysChecked.insert(key)。"
+    )
+
+    switch_body = _extract_brace_block(lock_body, r"switch\s+Self\.shouldMigrateFromKeychain\b[^{]*\{")
+    case_matches = sorted(
+        (m for m in (
+            re.search(r"\bcase\s+\.deleteOnly\s*:", switch_body),
+            re.search(r"\bcase\s+\.migrateValue\s*:", switch_body),
+            re.search(r"\bcase\s+\.none\s*:", switch_body),
+        ) if m is not None),
+        key=lambda m: m.start(),
+    )
+    assert len(case_matches) == 3, (
+        "HC-B14 违反：shouldMigrateFromKeychain 分支必须完整包含 .deleteOnly / .migrateValue / .none。"
+    )
+    cases: dict[str, str] = {}
+    for idx, match in enumerate(case_matches):
+        end = case_matches[idx + 1].start() if idx + 1 < len(case_matches) else len(switch_body)
+        label = match.group(0)
+        cases[label] = switch_body[match.end():end]
+
+    delete_only_case = next(v for k, v in cases.items() if ".deleteOnly" in k)
+    migrate_case = next(v for k, v in cases.items() if ".migrateValue" in k)
+
+    del_only_ok = _extract_brace_block(delete_only_case, r"if\s+legacyDelete\s*\(\s*key\s*\)\s*\{")
+    assert re.search(r"legacyKeysChecked\.insert\s*\(\s*key\s*\)", del_only_ok), (
+        "HC-B14 违反：.deleteOnly 分支必须在 legacyDelete(key) 成功后才标记 legacyKeysChecked.insert(key)。"
+    )
+    del_only_after_ok = delete_only_case[delete_only_case.index(del_only_ok) + len(del_only_ok):]
+    del_only_else = _extract_brace_block(del_only_after_ok, r"\belse\s*\{")
+    assert re.search(r"legacyDeletePending\.insert\s*\(\s*key\s*\)", del_only_else), (
+        "HC-B14 违反：.deleteOnly 删旧失败时必须记录 legacyDeletePending.insert(key) 以便后续重试。"
+    )
+
+    write_ok = _extract_brace_block(migrate_case, r"if\s+writeUnlocked\s*\([^)]*\)\s*\{")
+    migrate_after_write = migrate_case[migrate_case.index(write_ok) + len(write_ok):]
+    assert not re.search(r"legacyKeysChecked\.insert\s*\(", migrate_after_write), (
+        "HC-B14 违反：.migrateValue 中 writeUnlocked 失败路径不得标记 legacyKeysChecked.insert(key)。"
+    )
+    migrate_del_ok = _extract_brace_block(write_ok, r"if\s+legacyDelete\s*\(\s*key\s*\)\s*\{")
+    assert re.search(r"legacyKeysChecked\.insert\s*\(\s*key\s*\)", migrate_del_ok), (
+        "HC-B14 违反：.migrateValue 必须在 writeUnlocked 且 legacyDelete 成功后才标记 legacyKeysChecked.insert(key)。"
+    )
+    migrate_after_del = write_ok[write_ok.index(migrate_del_ok) + len(migrate_del_ok):]
+    migrate_del_else = _extract_brace_block(migrate_after_del, r"\belse\s*\{")
+    assert re.search(r"legacyDeletePending\.insert\s*\(\s*key\s*\)", migrate_del_else), (
+        "HC-B14 违反：.migrateValue 写成功但删旧失败时必须记录 legacyDeletePending.insert(key)。"
+    )
+
+    file_exists_block = _extract_brace_block(lock_body, r"if\s+fileExists\s*\{")
+    pending_block = _extract_brace_block(
+        file_exists_block, r"if\s+legacyDeletePending\.contains\s*\(\s*key\s*\)\s*\{"
+    )
+    return_val_match = re.search(r"\breturn\s+value\b", file_exists_block)
+    assert return_val_match and file_exists_block.index(pending_block) < return_val_match.start(), (
+        "HC-B14 违反：fileExists 分支必须在 return value 之前重试 legacyDeletePending。"
+    )
+    retry_del_ok = _extract_brace_block(pending_block, r"if\s+legacyDelete\s*\(\s*key\s*\)\s*\{")
+    assert re.search(r"legacyDeletePending\.remove\s*\(\s*key\s*\)", retry_del_ok) and re.search(
+        r"legacyKeysChecked\.insert\s*\(\s*key\s*\)", retry_del_ok
+    ), (
+        "HC-B14 违反：fileExists 重试 legacyDelete 成功后必须移除 legacyDeletePending 并标记 legacyKeysChecked。"
+    )
+
+    selftest_text = (IOS / "Tests" / "SharedStoreSelftest.swift").read_text(encoding="utf-8")
+    selftest_code = _blank_swift_comments(selftest_text)
+    b14_checks = 0
+    pos = 0
+    while True:
+        match = re.search(r"\bcheck\s*\(", selftest_code[pos:])
+        if not match:
+            break
+        open_idx = pos + match.end() - 1
+        close_idx = _skip_balanced(selftest_code, open_idx, "(", ")")
+        if "HC-B14" in selftest_code[open_idx:close_idx]:
+            b14_checks += 1
+        pos = close_idx
+    assert b14_checks >= 10, (
+        f"HC-B14 违反：SharedStoreSelftest.swift 至少应有 10 个带 HC-B14 标记的 check( 断言，实际仅 {b14_checks} 个。"
     )

@@ -32,7 +32,9 @@ enum PairingLink {
     /// 只预填、不应用：token 写进钥匙串前要用户自己点「应用配对」（与 Android 一致）。
     static func prefillText(for url: URL) -> String? {
         guard url.scheme?.lowercased() == scheme,
-              url.host?.lowercased() == host else {
+              url.host?.lowercased() == host,
+              (url.path.isEmpty || url.path == "/"),
+              url.fragment == nil else {
             return nil
         }
         return url.absoluteString
@@ -45,7 +47,9 @@ enum PairingLink {
         }
 
         guard components.scheme == scheme,
-              components.host == host else {
+              components.host == host,
+              (components.path.isEmpty || components.path == "/"),
+              components.fragment == nil else {
             return nil
         }
 

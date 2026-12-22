@@ -63,6 +63,15 @@ struct NodeSelftest {
         check(NodeHello(src: "de", dst: "z") == nil, "单字符非法")
         check(NodeHello(src: "", dst: "zh") == nil, "空串非法")
         check(NodeHello(src: "de", dst: "") == nil, "空目标语言非法")
+        check(NodeHello(src: "de\n", dst: "zh") == nil, "HC-B12：src 尾随换行非法")
+        check(NodeHello(src: "zh-Hans\n", dst: "de") == nil, "HC-B12：带地区码尾随换行非法")
+        check(NodeHello(src: " de", dst: "zh") == nil, "HC-B12：src 首尾空格非法")
+        check(NodeHello(src: "de ", dst: "zh") == nil, "HC-B12：src 尾随空格非法")
+        check(NodeHello(src: "de\u{0000}", dst: "zh") == nil, "HC-B12：src 控制字符非法")
+        check(!NodeEvent.isValidFinalTime(a0: Double.infinity, a1: 1),
+              "HC-B12：直接构造的非有限 a0 必须被 isFinite 校验拒绝")
+        check(!NodeEvent.isValidFinalTime(a0: 0, a1: Double.infinity),
+              "HC-B12：直接构造的非有限 a1 必须被 isFinite 校验拒绝")
     }
 
     static func testParse(_ check: (Bool, String) -> Void) {
@@ -103,7 +112,23 @@ struct NodeSelftest {
         check(NodeEvent.parse(#"{"ev":"unknown"}"#) == nil, "未知 ev → nil")
         check(NodeEvent.parse("not json") == nil, "非 JSON → nil")
         check(NodeEvent.parse(#"{"ev":"final","id":"abc","a0":1.0,"a1":2.0,"text":"x"}"#) == nil, "id 类型错 → nil")
+        check(NodeEvent.parse(#"{"ev":"final","id":0,"a0":1.0,"a1":2.0,"text":"x"}"#) == nil,
+              "HC-B16：final 零 id 必须拒绝")
+        check(NodeEvent.parse(#"{"ev":"translation","id":-1,"text":"x"}"#) == nil,
+              "HC-B16：translation 负 id 必须拒绝")
+        check(NodeEvent.parse(#"{"ev":"final","id":1,"a0":1.0,"a1":2.0,"text":" \n\t "}"#) == nil,
+              "HC-B16：final 空白文本必须拒绝")
+        check(NodeEvent.parse(#"{"ev":"translation","id":1,"text":"\n  "}"#) == nil,
+              "HC-B16：translation 空白文本必须拒绝")
         check(NodeEvent.parse(#"{"ev":"ready","cold":1}"#) == nil, "cold 非布尔 → nil")
+        check(NodeEvent.parse(#"{"ev":"final","id":9223372036854775807,"a0":1.0,"a1":2.0,"text":"x"}"#) == nil,
+              "HC-B21：NodeEvent 必须拒绝 Int.max 而不能溢出")
+        check(NodeEvent.parse(#"{"ev":"final","id":9223372036854775806,"a0":1.0,"a1":2.0,"text":"x"}"#) == nil,
+              "HC-B21：NodeEvent 必须拒绝 Int.max-1 的不可精确 Double")
+        check(NodeEvent.parse(#"{"ev":"final","id":9223372036854775808,"a0":1.0,"a1":2.0,"text":"x"}"#) == nil,
+              "HC-B21：NodeEvent 必须拒绝 2^63")
+        check(NodeEvent.parse(#"{"ev":"final","id":9223372036854775809,"a0":1.0,"a1":2.0,"text":"x"}"#) == nil,
+              "HC-B21：NodeEvent 必须拒绝 2^63+1")
     }
 
     static func testIsFatal(_ check: (Bool, String) -> Void) {

@@ -18,6 +18,15 @@ func runQuotaLedgerSelftest(_ check: @escaping (Bool, String) -> Void) {
     let file = root.appendingPathComponent("quota-ledger.json")
     let t0 = Date(timeIntervalSince1970: 10_000)
 
+    check(QuotaLedger.remainingRequests(from: ["x-ratelimit-remaining-requests": NSNumber(value: Int.max)]) == nil,
+          "HC-B21：额度头 Int.max 必须拒绝而不能溢出")
+    check(QuotaLedger.remainingRequests(from: ["x-ratelimit-remaining-requests": NSNumber(value: Int.max - 1)]) == nil,
+          "HC-B21：额度头 Int.max-1 的不可精确 Double 必须拒绝")
+    check(QuotaLedger.remainingRequests(from: ["x-ratelimit-remaining-requests": NSNumber(value: 9_223_372_036_854_775_808.0)]) == nil,
+          "HC-B21：额度头 2^63 必须拒绝")
+    check(QuotaLedger.remainingRequests(from: ["x-ratelimit-remaining-requests": NSNumber(value: 9_223_372_036_854_775_809.0)]) == nil,
+          "HC-B21：额度头 2^63+1 必须拒绝")
+
     func routeContext(_ state: CloudState) -> CloudRouteContext {
         CloudRouteContext(RouteInitial(
             hasKey: true, cloudEnabled: true, cloudState: state,
