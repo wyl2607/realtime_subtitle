@@ -33,6 +33,9 @@ final class LiveActivityTracker<State: Equatable & Sendable> {
 
     private let minInterval: TimeInterval
     private let now: () -> Date
+    /// 系统拒绝拉起活动（如 App 在后台）后的重试冷却，避免每次 sync 都打一次无效请求。
+    private let startRetryCooldown: TimeInterval = 10
+    private var lastStartFailureAt: Date?
     var startActivity: (@MainActor (String, State) -> ActivitySession?)?
     var onInvalidate: (@MainActor () -> Void)?
 
@@ -50,6 +53,7 @@ final class LiveActivityTracker<State: Equatable & Sendable> {
 
     func adopt(_ existing: ActivitySession) {
         invalidateSession()
+        lastStartFailureAt = nil
         session = existing
     }
 
@@ -85,10 +89,16 @@ final class LiveActivityTracker<State: Equatable & Sendable> {
     }
 
     private func start(sourceName: String, state: State) {
-        guard let created = startActivity?(sourceName, state) else {
-            invalidateSession()
+        if let failedAt = lastStartFailureAt,
+           now().timeIntervalSince(failedAt) < startRetryCooldown {
             return
         }
+        guard let created = startActivity?(sourceName, state) else {
+            invalidateSession()
+            lastStartFailureAt = now()
+            return
+        }
+        lastStartFailureAt = nil
         session = created
         lastPushed = state
         lastPushAt = now()
@@ -108,6 +118,7 @@ final class LiveActivityTracker<State: Equatable & Sendable> {
     private func end(with state: State) {
         trailingUpdate?.cancel()
         trailingUpdate = nil
+        lastStartFailureAt = nil
         invalidateIfInactive()
         guard let current = session else { return }
         invalidateSession()

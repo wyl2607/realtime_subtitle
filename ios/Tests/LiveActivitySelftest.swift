@@ -130,6 +130,60 @@ struct LiveActivitySelftest {
             "HC-B25：活跃态应正常更新、同状态去重并在停止采集时正常 end"
         )
 
+        // 7. 拉起失败（startActivity 返回 nil）后 10 秒内不再重复请求，避免每次 sync 都打无效请求
+        var failClock = Date(timeIntervalSince1970: 5000)
+        var failAttemptStates: [String] = []
+        var failCreated: [MockActivity] = []
+        let failTracker = LiveActivityTracker<String>(
+            minInterval: 0.05,
+            now: { failClock },
+            startActivity: { _, state in
+                failAttemptStates.append(state)
+                // 前三次请求模拟系统拒绝，第四次起（成功分支）拉起活动。
+                guard failAttemptStates.count >= 4 else { return nil }
+                let mock = MockActivity(id: "fail-act-\(failCreated.count + 1)")
+                failCreated.append(mock)
+                return mock.makeSession()
+            }
+        )
+
+        failTracker.sync(capturing: true, sourceName: "麦克风", state: "f1")
+        failClock = failClock.addingTimeInterval(3)
+        failTracker.sync(capturing: true, sourceName: "麦克风", state: "f2")
+        failClock = failClock.addingTimeInterval(5)
+        failTracker.sync(capturing: true, sourceName: "麦克风", state: "f3")
+        check(
+            failAttemptStates == ["f1"],
+            "HC-B25：startActivity 返回 nil 后 10 秒内多次 sync 只请求一次（实际 \(failAttemptStates)）"
+        )
+
+        // 到第 10 秒允许再次请求
+        failClock = failClock.addingTimeInterval(2)
+        failTracker.sync(capturing: true, sourceName: "麦克风", state: "f2")
+        check(
+            failAttemptStates == ["f1", "f2"],
+            "HC-B25：失败冷却满 10 秒后 sync 应再次请求（实际 \(failAttemptStates)）"
+        )
+
+        // 采集结束（end）清掉冷却限制，紧接着重新开始必须立即请求
+        failTracker.sync(capturing: false, sourceName: "麦克风", state: "f2")
+        failTracker.sync(capturing: true, sourceName: "麦克风", state: "f3")
+        check(
+            failAttemptStates == ["f1", "f2", "f3"],
+            "HC-B25：采集结束后重新开始应在同一次 sync 立即请求，不受旧失败冷却限制"
+        )
+
+        // 请求成功后清掉限制：活动被滑掉后的第一次重开仍在下一次 sync 立即尝试
+        failClock = failClock.addingTimeInterval(10)
+        failTracker.sync(capturing: true, sourceName: "麦克风", state: "f4")
+        failTracker.handleStateChange(.dismissed, for: failCreated[0].id)
+        failTracker.sync(capturing: true, sourceName: "麦克风", state: "f4")
+        check(
+            failCreated.count == 2 && failTracker.session?.id == "fail-act-2"
+                && failAttemptStates == ["f1", "f2", "f3", "f4", "f4"],
+            "HC-B25：请求成功后活动被滑掉，下一次 sync 必须立即重新请求（实际 \(failAttemptStates)）"
+        )
+
         if failures.isEmpty {
             print("LIVE ACTIVITY SELFTEST OK")
         } else {

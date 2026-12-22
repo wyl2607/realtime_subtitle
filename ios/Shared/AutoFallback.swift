@@ -265,6 +265,8 @@ struct AutoFallback {
         if route.tier() == .cloud {
             usingCloud = true
             usingLocal = false
+            // 进云端后本机不再识别，旧的本机半句状态不能留着卡住以后落回本机时的 nodeReady。
+            sentenceInProgress = false
             awaitingSentenceEnd = false
             return AutoFallbackDecision(action: .startCloud, status: AutoFallbackStatus.cloud)
         }
@@ -519,6 +521,8 @@ struct AutoFallback {
             // probe：档位回到云端，下一段只发一次试探（成败由 segment_success/failure 决定）。
             usingCloud = true
             usingLocal = false
+            // 进云端后本机不再识别，旧的本机半句状态不能留着卡住以后落回本机时的 nodeReady。
+            sentenceInProgress = false
             awaitingSentenceEnd = false
             return AutoFallbackDecision(action: .startCloud, status: AutoFallbackStatus.cloud)
         }
@@ -557,6 +561,8 @@ struct AutoFallback {
             guard !usingCloud else { return nil }
             usingCloud = true
             usingLocal = false
+            // 进云端后本机不再识别，旧的本机半句状态不能留着卡住以后落回本机时的 nodeReady。
+            sentenceInProgress = false
             awaitingSentenceEnd = false
             return AutoFallbackDecision(action: .startCloud, status: AutoFallbackStatus.cloud)
         }
