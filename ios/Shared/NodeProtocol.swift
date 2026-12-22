@@ -47,11 +47,13 @@ enum NodeEvent {
                   let a0 = doubleValue(object["a0"]),
                   let a1 = doubleValue(object["a1"]),
                   isValidFinalTime(a0: a0, a1: a1),
-                  let text = object["text"] as? String else { return nil }
+                  let text = (object["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { return nil }
             return .final(id: id, a0: a0, a1: a1, text: text)
         case "translation":
             guard let id = intValue(object["id"]),
-                  let text = object["text"] as? String else { return nil }
+                  let text = (object["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { return nil }
             return .translation(id: id, text: text)
         case "status":
             guard let code = object["code"] as? String,
@@ -113,11 +115,11 @@ enum NodeEvent {
         }
         let double = number.doubleValue
         guard double.rounded() == double,
-              double >= Double(Int.min),
-              double <= Double(Int.max) else {
+              double >= 1,
+              let int = Int(exactly: double) else {
             return nil
         }
-        return Int(double)
+        return int
     }
 
     private static func doubleValue(_ value: Any?) -> Double? {

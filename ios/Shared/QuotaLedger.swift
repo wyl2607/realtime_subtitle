@@ -786,11 +786,10 @@ final class QuotaLedger: @unchecked Sendable {
                 let double = number.doubleValue
                 guard double.isFinite,
                       double.rounded(.towardZero) == double,
-                      double >= Double(Int.min),
-                      double <= Double(Int.max) else {
+                      let int = Int(exactly: double) else {
                     return nil
                 }
-                return Int(double)
+                return int
             }
             return Int(String(describing: value).trimmingCharacters(in: .whitespacesAndNewlines))
         }

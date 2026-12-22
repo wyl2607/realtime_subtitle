@@ -2521,3 +2521,144 @@ def test_hc_b07_quota_ledger_persist_failure_visible_and_fail_closed():
     assert _count_marked_check_calls(selftest, "HC-B07") == 5, (
         "HC-B07 违反：QuotaLedgerSelftest 必须有 5 个含 HC-B07 的 check(...) 调用，注释里的 marker 不计数。"
     )
+
+
+def test_hc_b16_node_events_reject_invalid_ids_and_blank_text():
+    """硬约束 HC-B16：节点事件解析必须拒绝非法句子 ID 和空白文本。
+
+    来源 bug：NodeProtocol.swift 只检查 id/text 的基础类型，0/负 id 与空白字幕会进入显示链路。
+    必须怎么改：统一要求 id >= 1；final/translation 的 text trim 后必须非空，并在解析层拒绝。
+    """
+    raw = (IOS / "Shared" / "NodeProtocol.swift").read_text(encoding="utf-8")
+
+    def assert_shape(source: str) -> None:
+        clean = _blank_swift_comments(source)
+        parse = _extract_brace_block(clean, r"static func parse\(_ text: String\) -> NodeEvent\?")
+        int_value = _extract_brace_block(clean, r"private static func intValue\(_ value: Any\?\)")
+        assert re.search(r"double\s*>=\s*1", int_value), (
+            "HC-B16 违反：intValue 必须在数值转换前拒绝 id < 1。"
+        )
+        assert re.search(r"let int\s*=\s*Int\(exactly:\s*double\)", int_value), (
+            "HC-B16 违反：intValue 的整数转换结构不真实或被移除。"
+        )
+        final_case = parse[parse.index('case "final":'):parse.index('case "translation":')]
+        translation_case = parse[parse.index('case "translation":'):parse.index('case "status":')]
+        for label, case_body in [("final", final_case), ("translation", translation_case)]:
+            assert "trimmingCharacters(in: .whitespacesAndNewlines)" in case_body, (
+                f"HC-B16 违反：{label} 文本必须先 trim 再判断非空。"
+            )
+            assert re.search(r"!text\.isEmpty", case_body), (
+                f"HC-B16 违反：{label} 文本必须拒绝 trim 后的空字符串。"
+            )
+
+    assert_shape(raw)
+    mutated_comment = raw.replace(
+        "trimmingCharacters(in: .whitespacesAndNewlines)",
+        "/* trimmingCharacters(in: .whitespacesAndNewlines) */",
+        1,
+    )
+    with pytest.raises(AssertionError, match="HC-B16 违反"):
+        assert_shape(mutated_comment)
+    mutated_always_true = raw.replace("!text.isEmpty", "true", 1)
+    with pytest.raises(AssertionError, match="HC-B16 违反"):
+        assert_shape(mutated_always_true)
+
+    selftest = (IOS / "Tests" / "NodeSelftest.swift").read_text(encoding="utf-8")
+    assert _count_marked_check_calls(selftest, "HC-B16") == 4, (
+        "HC-B16 违反：NodeSelftest 必须有 4 个实际带 HC-B16 的 check(...) 拒绝用例。"
+    )
+
+
+def test_hc_b17_pairing_links_reject_nonstandard_path_and_fragment():
+    """硬约束 HC-B17：配对链接预填和解析必须限制 path，并拒绝 fragment。
+
+    来源 bug：PairingLink.swift 只校验 scheme/host，非标准深链接可进入配对确认和 Keychain 写入链路。
+    必须怎么改：prefillText 与 parse 都要求 path 为空或 `/`，且 fragment 必须为 nil。
+    """
+    raw = (IOS / "Shared" / "PairingLink.swift").read_text(encoding="utf-8")
+
+    def assert_shape(source: str) -> None:
+        clean = _blank_swift_comments(source)
+        prefill = _extract_brace_block(clean, r"static func prefillText\(for url: URL\)")
+        parse = _extract_brace_block(clean, r"static func parse\(_ string: String\) -> NodeConfig\?")
+        prefill_return = prefill.index("return url.absoluteString")
+        assert "(url.path.isEmpty || url.path == \"/\")" in prefill[:prefill_return], (
+            "HC-B17 违反：prefillText 缺少空 path 或 `/` 的边界校验。"
+        )
+        assert "url.fragment == nil" in prefill[:prefill_return], (
+            "HC-B17 违反：prefillText 缺少 fragment 拒绝。"
+        )
+        query_items = parse.index("let queryItems")
+        assert "(components.path.isEmpty || components.path == \"/\")" in parse[:query_items], (
+            "HC-B17 违反：parse 缺少空 path 或 `/` 的边界校验。"
+        )
+        assert "components.fragment == nil" in parse[:query_items], (
+            "HC-B17 违反：parse 缺少 fragment 拒绝。"
+        )
+
+    assert_shape(raw)
+    mutated_comment = raw.replace(
+        '(url.path.isEmpty || url.path == "/")',
+        '/* (url.path.isEmpty || url.path == "/") */',
+        1,
+    )
+    with pytest.raises(AssertionError, match="HC-B17"):
+        assert_shape(mutated_comment)
+    mutated_always_true = raw.replace(
+        '(components.path.isEmpty || components.path == "/")',
+        "true",
+        1,
+    )
+    with pytest.raises(AssertionError, match="HC-B17"):
+        assert_shape(mutated_always_true)
+
+    selftest = (IOS / "Tests" / "PairingSelftest.swift").read_text(encoding="utf-8")
+    assert _count_marked_check_calls(selftest, "HC-B17") == 4, (
+        "HC-B17 违反：PairingSelftest 必须分别覆盖 prefill/parse 的 path 与 fragment 拒绝。"
+    )
+
+
+def test_hc_b21_integer_boundaries_use_exact_conversion_without_trap():
+    """硬约束 HC-B21：节点帧和额度头的 Double→Int 转换必须 exact，不能在边界 trap。
+
+    来源 bug：Double(Int.max) 是 2^63，旧实现的范围 guard 放行后执行 Int(double) 会崩溃。
+    必须怎么改：NodeProtocol.intValue 与 QuotaLedger.remainingRequests 的 NSNumber 分支都使用
+    Int(exactly: double)，并保留字符串分支的 Int(String) 解析。
+    """
+    node_raw = (IOS / "Shared" / "NodeProtocol.swift").read_text(encoding="utf-8")
+    quota_raw = (IOS / "Shared" / "QuotaLedger.swift").read_text(encoding="utf-8")
+
+    def assert_shape(node_source: str, quota_source: str) -> None:
+        node_clean = _blank_swift_comments(node_source)
+        quota_clean = _blank_swift_comments(quota_source)
+        node_body = _extract_brace_block(node_clean, r"private static func intValue\(_ value: Any\?\)")
+        quota_body = _extract_brace_block(
+            quota_clean, r"static func remainingRequests\(from headers: \[AnyHashable: Any\]\)"
+        )
+        for label, body in [("NodeProtocol.intValue", node_body), ("QuotaLedger.remainingRequests", quota_body)]:
+            assert "let int = Int(exactly: double)" in body, (
+                f"HC-B21 违反：{label} 必须使用 Int(exactly: double) 防止 2^63 边界 trap。"
+            )
+            assert "return int" in body, f"HC-B21 违反：{label} 未返回 exact 转换结果。"
+            assert "return Int(double)" not in body, f"HC-B21 违反：{label} 仍存在不安全的 Int(double)。"
+
+    assert_shape(node_raw, quota_raw)
+    mutated_comment = node_raw.replace(
+        "let int = Int(exactly: double)",
+        "/* let int = Int(exactly: double) */",
+        1,
+    )
+    with pytest.raises(AssertionError, match="HC-B21"):
+        assert_shape(mutated_comment, quota_raw)
+    mutated_direct_cast = quota_raw.replace("let int = Int(exactly: double)", "let int = Int(double)", 1)
+    with pytest.raises(AssertionError, match="HC-B21"):
+        assert_shape(node_raw, mutated_direct_cast)
+
+    node_selftest = (IOS / "Tests" / "NodeSelftest.swift").read_text(encoding="utf-8")
+    quota_selftest = (IOS / "Tests" / "QuotaLedgerSelftest.swift").read_text(encoding="utf-8")
+    assert _count_marked_check_calls(node_selftest, "HC-B21") == 4, (
+        "HC-B21 违反：NodeSelftest 必须有 Int.max、Int.max-1、2^63、2^63+1 四个边界用例。"
+    )
+    assert _count_marked_check_calls(quota_selftest, "HC-B21") == 4, (
+        "HC-B21 违反：QuotaLedgerSelftest 必须有 NSNumber 的四个边界用例。"
+    )

@@ -8,6 +8,10 @@ func runPairingSelftest(_ check: (Bool, String) -> Void) {
         check(PairingLink.prefillText(for: URL(string: "https://example.com/pair?v=1")!) == nil, "非 rsnode 链接不预填")
         check(PairingLink.prefillText(for: URL(string: "rsnode://other?v=1")!) == nil, "rsnode 非 pair 路径不预填")
         check(PairingLink.prefillText(for: URL(string: "RSNODE://PAIR?v=1")!) != nil, "scheme/host 大小写不敏感")
+        check(PairingLink.prefillText(for: URL(string: "rsnode://pair/anything?v=1")!) == nil,
+              "HC-B17：预填必须拒绝非标准 path")
+        check(PairingLink.prefillText(for: URL(string: "rsnode://pair?v=1#fragment")!) == nil,
+              "HC-B17：预填必须拒绝 fragment")
     }
     let validLink = "rsnode://pair?v=1&id=node123&host=mini2.tailnet.ts.net&port=8791&tok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&name=Mini2"
     let validWithLang = "rsnode://pair?v=1&id=node123&host=mini2.tailnet.ts.net&port=8791&tok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&name=Mini2&src=de&dst=zh"
@@ -56,6 +60,10 @@ func runPairingSelftest(_ check: (Bool, String) -> Void) {
     check(PairingLink.parse("rsnode://pair?v=1&id=node123&host=mini2.tailnet.ts.net&port=65536&tok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&name=Mini2") == nil, "端口 65536 应失败")
     check(PairingLink.parse("rsnode://pair?v=1&id=node123&host=mini2@bad&port=8791&tok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&name=Mini2") == nil, "host 含非法字符 @ 应失败")
     check(PairingLink.parse("rsnode://pair?v=1&id=node123&host=mini2 bad&port=8791&tok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&name=Mini2") == nil, "host 含空格 应失败")
+    check(PairingLink.parse("rsnode://pair/anything?v=1&id=node123&host=mini2.tailnet.ts.net&port=8791&tok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&name=Mini2") == nil,
+          "HC-B17：解析必须拒绝非标准 path")
+    check(PairingLink.parse("rsnode://pair?v=1&id=node123&host=mini2.tailnet.ts.net&port=8791&tok=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&name=Mini2#fragment") == nil,
+          "HC-B17：解析必须拒绝 fragment")
 
     if let config = PairingLink.parse(validLink) {
         let desc = config.displayName
